@@ -4,6 +4,7 @@ const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { CITY_INFO } = require('./cities-data.js');
+const { buildSummaryTemplate } = require('./app.js');
 const { findHotels, makeHotelQuotes, RADIUS_METERS, MAX_SAMPLES, HOTEL_TIERS } = require('./hotel-quotes.js');
 
 const TRANSIT_CITY_CODES = { shanghai: '021', beijing: '010', guangzhou: '020', hangzhou: '0571', chengdu: '028' };
@@ -279,161 +280,75 @@ function makeShareCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
 const SUMMARY_TIER_LABELS = new Set(['舒适型', '高档型', '豪华型']);
 const SUMMARY_MAX_TEXT = 1200;
 
-function summaryDateLabel(value) {
-  const match = /^\d{4}-(\d{2})-(\d{2})$/.exec(value);
-  return match ? `${Number(match[1])}月${Number(match[2])}日` : '';
-}
-
-function summaryPlaceholders(facts) {
-  const values = {
-    city: facts.city,
-    in: summaryDateLabel(facts.checkIn),
-    out: summaryDateLabel(facts.checkOut),
-    nights: facts.nights,
-    tier: facts.tierLabel,
-    place: facts.place || null
-  };
-  facts.stations.forEach((station, index) => {
-    const position = index + 1;
-    const ok = Boolean(station.ok);
-    values[`ok${position}`] = ok;
-    values[`s${position}`] = station.name;
-    values[`e${position}`] = !ok && typeof station.reasonLabel === 'string' ? station.reasonLabel : null;
-    values[`avg${position}`] = ok ? station.mean : null;
-    values[`med${position}`] = ok ? station.median : null;
-    values[`n${position}`] = ok ? station.sampleCount : null;
-    values[`t${position}`] = ok && Number.isFinite(station.minutes) ? station.minutes : null;
-  });
-  return values;
-}
-
-// 去掉占位符后再检查数字，确保模型没有自己写数字。
 function summaryTextIsClean(text) {
-  const bare = text.replace(/\{\{\s*[a-z0-9]+\s*\}\}/gi, '');
-  return !/[0-9０-９]/.test(bare) &&
-    !/[零一二三四五六七八九十百千万亿两]\s*(家|晚|分钟|元|块|号|月|日|点|公里|米)/.test(bare) &&
-    !/号线|换乘|[¥￥]/.test(bare);
-}
-
-function renderSummaryText(text, values) {
-  let valid = true;
-  const rendered = text.replace(/\{\{\s*([a-z0-9]+)\s*\}\}/gi, (match, key) => {
-    const value = values[key.toLowerCase()];
-    if (value === undefined || value === null) valid = false;
-    return value == null ? '' : String(value);
-  });
-  if (!valid || rendered.includes('{{') || rendered.includes('}}')) return null;
-  return rendered;
-}
-
-function summarySystemPrompt(stations) {
-  const count = stations.length;
-  const tokens = [];
-  for (let index = 1; index <= count; index++) {
-    tokens.push(`第 ${index} 个站：{{s${index}}} 站名、{{ok${index}}} 布尔(true=查到报价, false=没查到)、{{avg${index}}} {{med${index}}} {{n${index}}} {{t${index}}} 只在 ok 为 true 时有值、{{e${index}}} 是 ok 为 false 时的原因文案(例如"800 米内没有高档型酒店")`);
-  }
-  return [
-    '你是和同行的朋友商量行程的人，要把酒店选址的报价整理成一段能直接复制给朋友的微信消息。',
-    '语气：短句、口语、像聊天，不要书面腔、不要给 AI 腔。可以用"看看、先、顺手、省点、划算、方便、有点贵、ok、干脆、算了、别、就、先看看"这些词。适度带一点主观偏好，不要假装自己是客观报告。',
-    '所有数字和专有信息都必须原样用下面的占位符，绝对不能自己写任何数字（阿拉伯数字或中文数字），不要编造线路名、换乘次数、酒店数量或其他数据。',
-    '可用占位符：{{city}} 城市、{{in}} 入住日期、{{out}} 退房日期、{{nights}} 晚数、{{tier}} 酒店档次、{{place}} 目的地。',
-    ...tokens,
-    'user 消息的 placeholders 给出了每个占位符的值，值为 null 或 {{okX}}=false 时，对应的 avg/med/n/t 占位符绝对不能用，用了整条线会被判错。{{okX}}=false 的站只能用 {{sX}} 和 {{eX}}。',
-    '三段要求：',
-    '  intro：一句话开头，像开口说"我们这次在{{city}}住{{tier}}酒店 {{nights}} 晚，先看看几个地儿的价格啊"这种。不要只机械报信息。',
-    `  lines：${count} 个字符串，与站点一一对应。{{okX}}=true 的站，每行以{{sX}}开头，要说清{{avgX}}均价、{{medX}}中位价、{{nX}}样本数，有{{tX}}时可补一句通勤；{{okX}}=false 的站，以{{sX}}开头，直接用{{eX}}的文案，再给个负面的倾向性，比如"{{eX}}，感觉住这里不太好"。不要自己改{{eX}}里的字。`,
-    '  advice：一句话给一个具体的倾向性建议，不要空话。比如"想省点钱就先从{{s1}}看起"、"预算宽裕的话{{s2}}去目的地更顺手"、"另外几个站都没查到像样的酒店，干脆就看{{s1}}吧"。可以点名某个占位符的站，但绝对不要推荐 {{okX}}=false 的站。绝对不要写"根据数据"、"综合来看"、"建议优先"这种 AI 腔。',
-    '返回 JSON：{ intro, lines: [...], advice }。intro 和 advice 是单行字符串，lines 是与站点数一致的数组，每一行只写该站对应的内容，每行必须以该站的 {{sX}} 占位符开头。不要加列表符号、不要加换行。'
-  ].join('\n');
+  return typeof text === 'string' && text.trim().length > 0 && text.length <= 120 &&
+    !/[\r\n{}0-9０-９¥￥]|号线|换乘/.test(text) &&
+    !/[零一二三四五六七八九十百千万亿两]\s*(家|晚|分钟|元|块|号|月|日|点|公里|米)/.test(text);
 }
 
 function makeSummaryCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
   return async (facts) => {
     try {
-    if (!apiKey || !baseUrl || !model) return null;
-    const base = new URL(baseUrl);
-    if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
-      throw new Error('SILICONFLOW_BASE_URL 无效。');
-    }
-    base.pathname = `${base.pathname.replace(/\/+$/, '')}/chat/completions`;
-    const values = summaryPlaceholders(facts);
-    const response = await request(base, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(12_000),
-      body: JSON.stringify({
-        model,
-        stream: false,
-        enable_thinking: false,
-        max_tokens: 900,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: summarySystemPrompt(facts.stations) },
-          { role: 'user', content: JSON.stringify({ placeholders: values }) }
-        ]
-      })
-    });
-    if (!response.ok) throw new Error('AI 生成失败');
-    const data = await response.json();
-    const copy = JSON.parse(data.choices?.[0]?.message?.content || 'null');
-    const singleLine = (value, max) => typeof value === 'string' && value.trim().length > 0 &&
-      value.length <= max && !/[\r\n]/.test(value) && !/^[•\-*]/.test(value.trim());
-    if (!copy || !singleLine(copy.intro, 120) || !singleLine(copy.advice, 120) ||
-      !Array.isArray(copy.lines) || copy.lines.length !== facts.stations.length) {
-      console.warn('[summary] AI 输出格式不合格', JSON.stringify(copy));
-      return null;
-    }
-    // 每一行都必须以对应占位符开头（ok=true 的站 sX 必填；ok=false 的站 sX + eX 必填）
-    for (let index = 0; index < facts.stations.length; index++) {
-      const item = copy.lines[index];
-      const station = facts.stations[index];
-      const placeholders = new Set(item.match(/\{\{\s*[a-z0-9]+\s*\}\}/gi) || []);
-      const hasS = placeholders.has(`{{s${index + 1}}}`);
-      if (!hasS) { console.warn(`[summary] 第${index+1}行缺少 s${index+1}`, item); return null; }
-      if (station.ok) {
-        const single = singleLine(item, 180);
-        const usesWrong = !single || placeholders.has(`{{e${index + 1}}}`);
-        if (usesWrong || placeholders.has(`{{ok${index + 1}}}`)) {
-          console.warn(`[summary] 第${index+1}行 ok=true 但用了禁用占位符`, item);
-          return null;
-        }
-      } else {
-        if (!placeholders.has(`{{e${index + 1}}}`)) { console.warn(`[summary] 第${index+1}行 ok=false 但没 e${index+1}`, item); return null; }
-        const forbidden = [`avg${index + 1}`, `med${index + 1}`, `n${index + 1}`, `t${index + 1}`, `ok${index + 1}`];
-        if (forbidden.some((key) => placeholders.has(`{{${key}}}`))) {
-          console.warn(`[summary] 第${index+1}行 ok=false 但用了数字占位符`, item);
-          return null;
-        }
-        if (!singleLine(item, 180)) { console.warn(`[summary] 第${index+1}行过长或含换行`, item); return null; }
+      if (!apiKey || !baseUrl || !model) return null;
+      const base = new URL(baseUrl);
+      if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
+        throw new Error('SILICONFLOW_BASE_URL 无效。');
       }
-    }
-    const banned = /综上所述|综合来看|根据(数据|以上)|整理(好了|如下)|一目了然|建议优先|推荐|值得关注|需要注意|以下是|概括|总之|因此|综上|分析|仅供参考|希望对你|祝你玩得开心/g;
-    if (banned.test(copy.intro) || banned.test(copy.advice) || copy.lines.some((line) => banned.test(line))) {
-      console.warn('[summary] AI 腔禁词命中', { intro: copy.intro, advice: copy.advice });
-      return null;
-    }
-    // advice 不能点名 ok=false 的站
-    for (let index = 0; index < facts.stations.length; index++) {
-      const adviceRef = facts.stations[index].ok ? null : advice.match(new RegExp(`\\{\\{\\s*s${index + 1}\\s*\\}\\}`, 'g'));
-      if (adviceRef && adviceRef.length) {
-        console.warn(`[summary] advice 点名了 ok=false 的站 s${index+1}`, copy.advice);
+      base.pathname = `${base.pathname.replace(/\/+$/, '')}/chat/completions`;
+      const available = facts.stations.filter((station) => station.ok);
+      const lowestPrice = Math.min(...available.map((station) => station.mean));
+      const knownCommutes = available.filter((station) => Number.isFinite(station.minutes));
+      const shortestCommute = Math.min(...knownCommutes.map((station) => station.minutes));
+      const candidates = available.map((station, index) => ({
+        id: index + 1,
+        lowestPrice: available.some((item) => item.mean > lowestPrice) && station.mean === lowestPrice,
+        quickest: knownCommutes.some((item) => item.minutes > shortestCommute) && station.minutes === shortestCommute
+      }));
+      const response = await request(base, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(12_000),
+        body: JSON.stringify({
+          model,
+          stream: false,
+          enable_thinking: false,
+          max_tokens: 300,
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: [
+              '你在微信里和同行人商量住哪儿。说话像朋友，开头和理由各写一句。',
+              '程序会插入日期、站名、报价、样本数和通勤详情。你只写开头和选站理由，不要在句子里写地名、数字、占位符或车次。',
+              '从候选中选一个站。lowestPrice 为 true 表示均价较低，quickest 为 true 表示已知通勤较快。只有一个候选时，不做价格或时间比较。',
+              '只返回 JSON：{"intro":"我们先看看住哪儿划算。","stationId":1,"advice":"可以按这个预算先看看有没有合适的房。"}。字段名保持一致，stationId 必须是候选的 id，advice 只写理由，不用第几站来称呼。'
+            ].join('\n') },
+            { role: 'user', content: JSON.stringify({ candidates }) }
+          ]
+        })
+      });
+      if (!response.ok) {
+        console.warn('[summary] AI 上游请求失败', { status: response.status });
         return null;
       }
+      const data = await response.json();
+      const copy = JSON.parse(data.choices?.[0]?.message?.content || 'null');
+      const id = copy?.stationId;
+      const station = Number.isInteger(id) || (typeof id === 'string' && /^\d+$/.test(id))
+        ? available[Number(id) - 1] : undefined;
+      const intro = summaryTextIsClean(copy?.intro) ? copy.intro.trim() : '';
+      const advice = station?.ok && summaryTextIsClean(copy?.advice)
+        ? `可以先看看${station.name}。${copy.advice.trim()}` : '';
+      if (!intro && !advice) {
+        console.warn('[summary] AI 开头和选站建议均无法使用');
+        return null;
+      }
+      const text = buildSummaryTemplate(facts, { intro, advice });
+      return text.length <= SUMMARY_MAX_TEXT ? text : null;
+    } catch (error) {
+      console.warn('[summary] AI 调用异常', error?.name);
+      return null;
     }
-    const parts = [copy.intro.trim(), copy.lines.map((item) => item.trim()).join('\n'), copy.advice.trim()];
-    const cleaned = parts.map((part) => {
-      if (!summaryTextIsClean(part)) { console.warn('[summary] 去掉占位符后仍有数字/专用词', part); return null; }
-      return renderSummaryText(part, values);
-    });
-    if (cleaned.some((part) => part === null)) return null;
-    const text = cleaned.map((part, idx) => (idx === 1 ? part.split('\n').map((line) => `• ${line}`).join('\n') : part)).join('\n\n');
-    if (text.length > SUMMARY_MAX_TEXT) { console.warn('[summary] 最终文字过长', text.length); return null; }
-    return text;
-  } catch (error) {
-    console.warn('[summary] AI 调用异常', error?.message || error);
-    return null;
-  }
   };
 }
 

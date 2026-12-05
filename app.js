@@ -314,7 +314,7 @@ function summaryDateLabel(value) {
 }
 
 // 总结里的每个数字都由这里拼进去，模板和 AI 文案共用同一份事实。
-function buildSummaryTemplate(facts) {
+function buildSummaryTemplate(facts, copy) {
   const { city, checkIn, checkOut, nights, tierLabel, place, placeCount = 1, stations = [] } = facts || {};
   if (!stations.length) return '先勾选至少一个站点，再生成分享文案。';
   const ok = stations.filter((item) => item.ok);
@@ -337,7 +337,11 @@ function buildSummaryTemplate(facts) {
   const advice = stations.length > 1
     ? `按上面的报价，${lowest.name}的均价最低，想省预算可以优先看它。`
     : `上面是${lowest.name}的报价，可以先按这个预算挑房。`;
-  const pieces = [intro, lines.join('\n'), [advice, extra].filter(Boolean).join(' ')];
+  const pieces = [
+    [copy?.intro, intro].filter(Boolean).join('\n'),
+    lines.join('\n'),
+    copy?.advice || [advice, extra].filter(Boolean).join(' ')
+  ];
   return pieces.join('\n\n');
 }
 
