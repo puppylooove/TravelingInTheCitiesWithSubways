@@ -3,7 +3,7 @@ services:
     name: yanxianzhu
     runtime: node
     plan: free
-    buildCommand: npm ci && node --check server.js && node --check app.js && node --check hotel-quotes.js
+    buildCommand: npm ci && echo '=== node_modules/@fly-ai ===' && ls -la node_modules/@fly-ai/ 2>&1 && echo '=== npm ls ===' && npm ls 2>&1 && node --check server.js && node --check app.js && node --check hotel-quotes.js
     startCommand: node server.js
     healthCheckPath: /
     envVars:
