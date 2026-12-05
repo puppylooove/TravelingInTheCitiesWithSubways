@@ -13,7 +13,9 @@
   <header class="topbar">
     <button class="brand" id="home" type="button" aria-label="沿线住首页"><span class="brand-icon" aria-hidden="true"></span>沿线住</button>
     <nav aria-label="找房步骤"><ol class="steps">
-      <li aria-current="step">城市</li><li>景点</li><li>线路与住宿</li>
+      <li><button type="button" data-page="0" aria-current="step" disabled>城市</button></li>
+      <li><span class="step-separator" aria-hidden="true">›</span><button type="button" data-page="1" disabled>景点</button></li>
+      <li><span class="step-separator" aria-hidden="true">›</span><button type="button" data-page="2" disabled>线路与住宿</button></li>
     </ol></nav>
   </header>
   <main>
@@ -37,51 +39,48 @@
     </section>
     <section id="places-page" class="layout" hidden>
       <div class="section-heading">
-        <button class="back" type="button" data-page="0">返回城市</button>
         <h1 id="places-title" tabindex="-1">上海想去哪里？</h1>
         <p class="lede">选择你实际想去的景点，推荐会根据你的行程变化。</p>
       </div>
+      <div id="places-search">
+        <form id="point-form">
+          <label for="point-query">添加目的地</label>
+          <div class="city-input"><input id="point-query" maxlength="80" autocomplete="off" placeholder="搜索想去的地方">
+            <button class="secondary" id="point-submit" type="submit">搜索</button>
+          </div>
+          <p id="map-station-hint" class="map-station-hint" hidden>点击地图上的地铁站，可切换住宿站。</p>
+          <p id="point-feedback" class="feedback" role="status"></p>
+          <div id="point-matches" class="place-matches"></div>
+        </form>
+      </div>
+      <div id="added-places" class="chip-list" aria-label="自己添加的地点" hidden></div>
       <div class="selection-bar">
         <strong>热门景点</strong>
         <div class="actions"><button class="secondary" id="select-all" type="button">全选</button><button class="secondary" id="clear-all" type="button">清空选择</button></div>
       </div>
       <div class="place-grid" id="place-list"></div>
       <div class="page-action">
-        <p id="selection-count" role="status">自己添加景点</p><button class="primary" id="show-results" type="button">查看地铁图</button>
+        <p id="selection-count" role="status"></p><button class="primary" id="show-results" type="button">查看地铁图</button>
       </div>
     </section>
     <section id="results-page" class="layout" hidden>
       <div class="section-heading">
-        <button class="back" type="button" data-page="1">返回景点</button>
         <h1 id="results-title" tabindex="-1">沿上海地铁找住宿</h1>
-        <p class="lede">比较从哪个站出发更方便，再看看沿线有哪些住宿。</p>
+        <p class="lede">选一个住宿站，看看去每个地点怎么走。</p>
       </div>
       <div class="trip-bar">
         <div id="trip-points" aria-label="已选地点" class="chip-list"></div>
-        <button class="primary" id="add-point" type="button" aria-expanded="false" aria-controls="point-form">新增点位</button>
       </div>
-      <div class="map-workspace">
-        <form id="point-form" hidden>
-          <div class="point-form-heading">
-            <label for="point-query">酒店、景点或地址</label>
-            <button id="close-point-form" class="point-form-close" type="button" aria-label="关闭新增点位搜索">×</button>
-          </div>
-          <div class="city-input"><input id="point-query" maxlength="80" autocomplete="off" placeholder="输入酒店全名、分店名或地址">
-            <button class="secondary" id="point-submit" type="submit">搜索</button>
-          </div>
-          <button class="back" id="pin-mode" type="button" aria-pressed="false">在地图上落点</button>
-          <p id="point-feedback" class="feedback" role="status"></p>
-          <div id="point-matches" class="place-matches"></div>
-        </form>
+      <div id="map-workspace" class="map-workspace">
         <div class="map-frame">
-          <canvas id="metro-map" aria-label="完整地铁图。可用下方线路和站点按钮浏览。" role="img"></canvas>
+          <canvas id="metro-map" aria-label="完整地铁图。点击站点切换住宿站，也可用下方站点按钮切换。" role="img"></canvas>
           <div id="station-tooltip" class="station-tooltip" role="tooltip" hidden></div>
           <div id="map-title" class="map-label">上海地铁全线网</div>
           <div class="map-layers" aria-label="地图图层">
             <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部地铁</button>
             <button id="district-toggle" class="secondary" type="button" aria-pressed="false">显示行政区</button>
           </div>
-          <div class="map-keys"><span><i data-point-role="origin"></i>出发地点</span><span><i data-point-role="boarding"></i>当前上车站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span id="preview-key" hidden><i data-point-role="preview"></i>预览地点</span><span><i class="dark"></i>推荐线路</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
+          <div class="map-keys"><span><i data-point-role="boarding"></i>当前住宿站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span id="preview-key" hidden><i data-point-role="preview"></i>预览地点</span><span><i class="dark"></i>行程线路</span><span id="walk-key" hidden><i class="walk"></i>步行示意</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
           <div class="map-controls" aria-label="地图缩放">
             <button type="button" data-zoom="in" aria-label="放大地图">+</button>
             <button type="button" data-zoom="out" aria-label="缩小地图">−</button>
@@ -91,51 +90,85 @@
       </div>
       <p id="district-feedback" class="station-notes" role="status" hidden></p>
       <div class="rec-heading">
-        <div>
-          <h2 id="recommendation-title">推荐线路</h2>
-          <p id="recommendation-note">按乘坐站数和换乘次数估算，未计入步行和候车。</p>
-        </div>
-        <div class="recommendation-options">
-          <label for="recommendation-scope">出发地点</label>
-          <select id="recommendation-scope"><option value="">未选出发地点</option></select>
-        </div>
+        <h2>推荐住宿站</h2>
       </div>
+      <form id="hotel-quotes-form" class="hotel-quotes-form" hidden>
+        <label>入住日期 <input id="hotel-check-in" type="date" required></label>
+        <label>退房日期 <input id="hotel-check-out" type="date" required></label>
+        <label>酒店档次
+          <select id="hotel-tier">
+            <option value="3" data-label="舒适型">三档（舒适型）</option>
+            <option value="4" data-label="高档型">四档（高档型）</option>
+            <option value="5" data-label="豪华型">五档（豪华型）</option>
+          </select>
+        </label>
+        <button id="hotel-quotes-submit" class="secondary" type="submit">比较住宿价格</button>
+        <p id="hotel-quotes-status" class="station-notes" role="status"></p>
+      </form>
       <div id="recommendations" class="recommendations"></div>
-      <div id="line-browser" class="line-browser">
-        <label for="line-picker">浏览所有线路</label>
-        <select id="line-picker"><option value="">选择线路</option></select>
-      </div>
-      <div id="station-panel" class="station-panel" hidden></div>
-      <section id="compare-panel" class="station-panel compare-panel" aria-labelledby="compare-title" hidden>
-        <h2 id="compare-title">对比出行路线</h2>
-        <form id="compare-form" class="compare-form">
-          <label>出发点 <select id="compare-origin" required><option value="" disabled hidden>请选择出发点</option></select></label>
-          <div class="compare-boarding" role="group" aria-labelledby="compare-boarding-title" aria-describedby="compare-boarding-hint">
-            <strong id="compare-boarding-title">候选上车站</strong>
-            <div id="compare-stations" class="chip-list"></div>
-            <p id="compare-boarding-hint" class="station-notes">每个站单独算一条路线。</p>
-          </div>
-          <label>共同目的地 <select id="compare-destination" required></select></label>
-          <fieldset id="compare-access" class="compare-access" hidden>
-            <legend>接驳方式</legend>
-            <label>到上车站 <select id="compare-first-mode"><option value="walking">步行</option><option value="bicycling">骑行</option><option value="driving">驾车</option></select></label>
-            <label>下车后 <select id="compare-last-mode"><option value="walking">步行</option><option value="bicycling">骑行</option><option value="driving">驾车</option></select></label>
-          </fieldset>
-          <button class="primary" id="compare-run" type="submit">查询路线</button>
-        </form>
-        <p class="station-notes">出行耗时由高德估算。</p>
-        <p id="compare-feedback" class="feedback" role="status"></p>
-        <div id="compare-results" class="compare-results"></div>
-        <button id="share-generate" class="secondary" type="button" hidden>生成分享文案</button>
-        <div id="share-panel" class="share-panel" hidden>
-          <label for="share-message">发给同行人</label>
-          <textarea id="share-message" rows="6"></textarea>
-          <button class="primary" id="share-copy" type="button">复制文案</button>
+      <section id="lodging-panel" class="station-panel" aria-labelledby="lodging-title" hidden>
+        <div class="lodging-heading">
+          <h2 id="lodging-title" tabindex="-1"></h2>
+          <a id="lodging-ctrip" class="secondary" target="_blank" rel="noopener noreferrer">复制站名并打开携程</a>
+          <a id="lodging-fliggy" class="secondary" href="https://www.fliggy.com/?tab=hotel" target="_blank" rel="noopener noreferrer">复制站名并打开飞猪</a>
         </div>
-        <p id="share-feedback" class="station-notes" role="status"></p>
+        <details id="station-panel" class="lodging-stations" hidden>
+          <summary>查看当前线路上本站附近的站和酒店价格</summary>
+          <div id="station-list" class="lodging-station-list"></div>
+          <div class="quote-row">
+            <span class="quote-row-label">酒店报价</span>
+            <p id="station-quote" class="station-quote" role="status" aria-live="polite">点选上方站点，查询该站酒店报价。</p>
+          </div>
+        </details>
+        <div class="lodging-notes">
+          <p class="station-notes">高德路线按次日上午 10 点估算。</p>
+          <span class="lodging-notes-label">最后一段</span>
+          <div id="lodging-last-mode" class="chip-list" role="group" aria-label="景点卡片最后一段出行方式">
+            <button type="button" class="chip" data-mode="walking" aria-pressed="true">步行</button>
+            <button type="button" class="chip" data-mode="bicycling" aria-pressed="false">骑行</button>
+            <button type="button" class="chip" data-mode="driving" aria-pressed="false">驾车</button>
+          </div>
+        </div>
+        <div id="lodging-trips" class="lodging-trips" role="region" aria-label="从住宿站到各目的地" tabindex="0"></div>
       </section>
       <p class="attribution">地铁线路与站点数据来自 <a href="https://map.amap.com/subway/index.html" target="_blank" rel="noopener noreferrer">高德地图地铁图</a>。图中站间连线为示意。</p>
+      <div class="share-footer">
+        <button class="secondary share-button" id="share-trip" type="button">分享这个行程</button>
+        <button class="primary share-button" id="generate-summary" type="button">生成分享文案</button>
+      </div>
     </section>
   </main>
+  <div id="share-restore" class="restore-overlay" hidden>
+    <div class="restore-card" role="status" aria-live="assertive">
+      <span class="restore-spinner" aria-hidden="true"></span>
+      <p id="share-restore-text">正在还原分享的行程…</p>
+      <p class="station-notes">马上用同样的条件查询最新报价。</p>
+    </div>
+  </div>
+  <dialog id="share-dialog" class="share-dialog" aria-labelledby="share-dialog-title">
+    <h2 id="share-dialog-title">分享这个行程</h2>
+    <p class="station-notes">对方看到的是同一条件下的最新报价。</p>
+    <input id="share-link" type="text" readonly aria-label="分享链接">
+    <p id="share-status" class="station-notes" role="status"></p>
+    <div class="share-actions">
+      <button class="primary" id="share-copy" type="button">复制链接</button>
+      <button class="secondary" id="share-close" type="button">关闭</button>
+    </div>
+  </dialog>
+  <dialog id="summary-dialog" class="share-dialog summary-dialog" aria-labelledby="summary-title">
+    <h2 id="summary-title">生成分享文案</h2>
+    <p class="station-notes">勾选要写进总结的住宿站，文字可以改完再复制。</p>
+    <div id="summary-stations" class="summary-stations" role="group" aria-label="要总结的住宿站"></div>
+    <p id="summary-status" class="station-notes" role="status"></p>
+    <div class="summary-preview-head">
+      <label class="summary-preview-label" for="summary-text">总结预览</label>
+      <button class="primary" id="summary-copy" type="button">复制</button>
+    </div>
+    <textarea id="summary-text" class="summary-text" rows="9"></textarea>
+    <div class="share-actions">
+      <button class="secondary" id="summary-close" type="button">关闭</button>
+    </div>
+  </dialog>
+  <p id="app-toast" class="app-toast" role="status" hidden></p>
 </body>
 </html>

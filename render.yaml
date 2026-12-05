@@ -3,13 +3,15 @@ services:
     name: yanxianzhu
     runtime: node
     plan: free
-    buildCommand: node --check server.js && node --check app.js
+    buildCommand: npm ci && node --check server.js && node --check app.js && node --check hotel-quotes.js
     startCommand: node server.js
     healthCheckPath: /
     envVars:
       - key: SKIP_INSTALL_DEPS
         value: "true"
       - key: AMAP_WEB_SERVICE_KEY
+        sync: false
+      - key: FLYAI_API_KEY
         sync: false
       - key: SILICONFLOW_API_KEY
         sync: false
