@@ -7,8 +7,6 @@ services:
     startCommand: node server.js
     healthCheckPath: /
     envVars:
-      - key: NODE_VERSION
-        value: "22"
       - key: AMAP_WEB_SERVICE_KEY
         sync: false
       - key: FLYAI_API_KEY
