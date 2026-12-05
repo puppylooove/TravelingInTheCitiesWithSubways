@@ -67,8 +67,7 @@ function mcpCall({ apiKey, signSecret, toolName, args, timeoutMs = 15_000 }) {
   });
 }
 
-function findHotels({ apiKey, signSecret }) {
-  const secret = signSecret || DEFAULT_SIGN_SECRET;
+function findHotels(apiKey) {
   return async ({ city, stationName, checkIn, checkOut, tier }) => {
     const args = {
       destName: city,
@@ -80,7 +79,7 @@ function findHotels({ apiKey, signSecret }) {
       checkOutDate: checkOut,
       limit: 10
     };
-    const { status, body } = await mcpCall({ apiKey, signSecret: secret, toolName: 'search_hotels', args });
+    const { status, body } = await mcpCall({ apiKey, signSecret: DEFAULT_SIGN_SECRET, toolName: 'search_hotels', args });
     if (status !== 200) throw new Error(`FlyAI MCP ${status}: ${body.slice(0, 200)}`);
     const response = JSON.parse(body);
     if (!response?.result?.content?.length) throw new Error('FlyAI MCP empty result');

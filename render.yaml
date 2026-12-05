@@ -11,8 +11,6 @@ services:
         sync: false
       - key: FLYAI_API_KEY
         sync: false
-      - key: FLYAI_SIGN_SECRET
-        sync: false
       - key: SILICONFLOW_API_KEY
         sync: false
       - key: SILICONFLOW_BASE_URL

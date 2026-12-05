@@ -645,7 +645,7 @@ function createServer(search, options = {}) {
   const summaryReady = Boolean(storyteller?.apiKey && storyteller.baseUrl && storyteller.model);
   const writeSummary = options.summary ?? (summaryReady ? makeSummaryCopy(storyteller) : null);
   const getDistricts = options.districts ?? (amapKey ? makeDistrictLookup(amapKey) : null);
-  const getQuotes = options.hotelQuotes ?? (flyaiKey ? makeHotelQuotes(findHotels({ apiKey: flyaiKey, signSecret: setting('FLYAI_SIGN_SECRET') })) : null);
+  const getQuotes = options.hotelQuotes ?? (flyaiKey ? makeHotelQuotes(findHotels(flyaiKey)) : null);
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     if (url.pathname === '/api/hotel-quotes') return hotelQuotesResponse(request, response, getQuotes);
