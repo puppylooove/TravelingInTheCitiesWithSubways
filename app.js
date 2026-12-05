@@ -289,7 +289,7 @@ function startApp() {
 
   function getCityData(id) {
     if (!cityDataRequests.has(id)) {
-      const request = fetch(CITY_INFO[id].dataUrl)
+      const request = fetch(`.${CITY_INFO[id].dataUrl}`)
         .then((response) => {
           if (!response.ok) throw new Error('城市数据加载失败');
           return response.json();
