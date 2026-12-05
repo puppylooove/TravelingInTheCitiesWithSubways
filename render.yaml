@@ -3,7 +3,7 @@ services:
     name: yanxianzhu
     runtime: node
     plan: free
-    buildCommand: npm ci && echo '=== node_modules/@fly-ai ===' && ls -la node_modules/@fly-ai/ 2>&1 && echo '=== npm ls ===' && npm ls 2>&1 && node --check server.js && node --check app.js && node --check hotel-quotes.js
+    buildCommand: node --check server.js && node --check app.js && node --check hotel-quotes.js
     startCommand: node server.js
     healthCheckPath: /
     envVars:
@@ -12,6 +12,8 @@ services:
       - key: AMAP_WEB_SERVICE_KEY
         sync: false
       - key: FLYAI_API_KEY
+        sync: false
+      - key: FLYAI_SIGN_SECRET
         sync: false
       - key: SILICONFLOW_API_KEY
         sync: false

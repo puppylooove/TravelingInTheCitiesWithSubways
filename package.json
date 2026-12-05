@@ -1,7 +1,4 @@
 {
   "name": "yanxianzhu",
-  "private": true,
-  "dependencies": {
-    "@fly-ai/flyai-cli": "1.0.16"
-  }
+  "private": true
 }

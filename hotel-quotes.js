@@ -1,8 +1,10 @@
-const path = require('node:path');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
+const crypto = require('node:crypto');
+const https = require('node:https');
+const { URL } = require('node:url');
 
-const run = promisify(execFile);
+const MCP_URL = 'https://flyai.open.fliggy.com/mcp';
+const DEFAULT_SIGN_SECRET = 'XSbdYnucPARDc9knhD8+X6hxdD1Nh6ZGI6Hadg25kBw=';
+const SIGN_VERSION = '7';
 const RADIUS_METERS = 800;
 const MAX_SAMPLES = 5;
 const CACHE_TTL = 5 * 60 * 1000;
@@ -14,20 +16,79 @@ const HOTEL_TIERS = {
   5: new Set(['豪华型', '五星级'])
 };
 
-function findHotels(apiKey) {
-  return async ({ city, stationName, checkIn, checkOut, tier }) => {
-    const cli = path.join(path.dirname(require.resolve('@fly-ai/flyai-cli/package.json')), 'dist/flyai-bundle.cjs');
-    const { stdout } = await run(process.execPath, [
-      cli, 'search-hotel', '--dest-name', city, '--key-words', stationName, '--hotel-types', '酒店',
-      '--hotel-stars', String(tier), '--sort', 'distance_asc', '--check-in-date', checkIn, '--check-out-date', checkOut
-    ], {
-      env: { FLYAI_API_KEY: apiKey, FLYAI_JSON: '1' },
-      timeout: 12_000,
-      maxBuffer: 512 * 1024
+function sha256hex(s) {
+  return crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+}
+function bearerHeader(apiKey) {
+  apiKey = (apiKey ?? '').trim();
+  return apiKey ? (apiKey.startsWith('Bearer ') ? apiKey : 'Bearer ' + apiKey) : '';
+}
+function signHeaders({ secret, body, pathname, timestampMs, apiKey }) {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const bodyHash = sha256hex(body);
+  const authHash = sha256hex(bearerHeader(apiKey));
+  const stringToSign = ['POST', pathname, String(timestampMs), nonce, bodyHash, authHash].join('\n');
+  const sign = crypto.createHmac('sha256', secret).update(stringToSign, 'utf8').digest('base64url');
+  return {
+    'x-flyai-sign-ver': SIGN_VERSION,
+    'x-flyai-sign-alg': 'hmac-sha256',
+    'x-flyai-ts': String(timestampMs),
+    'x-flyai-nonce': nonce,
+    'x-flyai-sign': sign
+  };
+}
+
+function mcpCall({ apiKey, signSecret, toolName, args, timeoutMs = 15_000 }) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: toolName, arguments: args }
     });
-    const result = JSON.parse(stdout);
-    if (result?.status !== 0 || !Array.isArray(result?.data?.itemList)) throw new Error('FlyAI hotel search failed');
-    return result.data.itemList;
+    const url = new URL(MCP_URL);
+    const timestampMs = Date.now();
+    const signed = signHeaders({ secret: signSecret, body, pathname: url.pathname, timestampMs, apiKey });
+    const req = https.request({
+      hostname: url.hostname, path: url.pathname, method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json',
+        'Authorization': bearerHeader(apiKey), ...signed },
+      timeout: timeoutMs
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, body: text });
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.write(body);
+    req.end();
+  });
+}
+
+function findHotels({ apiKey, signSecret }) {
+  const secret = signSecret || DEFAULT_SIGN_SECRET;
+  return async ({ city, stationName, checkIn, checkOut, tier }) => {
+    const args = {
+      destName: city,
+      keyWords: stationName,
+      hotelTypes: '酒店',
+      hotelStars: String(tier),
+      sort: 'distance_asc',
+      checkInDate: checkIn,
+      checkOutDate: checkOut,
+      limit: 10
+    };
+    const { status, body } = await mcpCall({ apiKey, signSecret: secret, toolName: 'search_hotels', args });
+    if (status !== 200) throw new Error(`FlyAI MCP ${status}: ${body.slice(0, 200)}`);
+    const response = JSON.parse(body);
+    if (!response?.result?.content?.length) throw new Error('FlyAI MCP empty result');
+    const text = response.result.content.find((c) => c.type === 'text')?.text;
+    if (!text) throw new Error('FlyAI MCP missing text content');
+    const data = JSON.parse(text);
+    if (!Array.isArray(data?.data?.itemList)) throw new Error('FlyAI MCP malformed itemList');
+    return data.data.itemList;
   };
 }
 
