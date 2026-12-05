@@ -1,0 +1,396 @@
+const http = require('node:http');
+const fs = require('node:fs/promises');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { CITY_INFO } = require('./cities-data.js');
+
+const TRANSIT_CITY_CODES = { shanghai: '021', beijing: '010', guangzhou: '020', hangzhou: '0571', chengdu: '028' };
+const MAX_COMPARE_STATIONS = 3;
+
+function loadLocalConfig(file = path.join(__dirname, 'config.local.json'), env = process.env) {
+  let local = {};
+  try {
+    local = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error('无法读取 config.local.json，请检查文件和 JSON 格式。');
+  }
+  if (!local || typeof local !== 'object' || Array.isArray(local)) {
+    throw new Error('config.local.json 必须包含一个 JSON 对象。');
+  }
+  const setting = (name) => {
+    const value = local[name];
+    if (value !== undefined && typeof value !== 'string') {
+      throw new Error(`config.local.json 中的 ${name} 必须是字符串。`);
+    }
+    return value?.trim() || env[name]?.trim() || '';
+  };
+  return {
+    amapKey: setting('AMAP_WEB_SERVICE_KEY'),
+    storyteller: {
+      apiKey: setting('SILICONFLOW_API_KEY'),
+      baseUrl: setting('SILICONFLOW_BASE_URL'),
+      model: setting('STORYTELLER_MODEL_BUILD')
+    }
+  };
+}
+
+function makePlaceSearch(apiKey, request = fetch) {
+  return async (region, query) => {
+    if (!apiKey) {
+      throw Object.assign(new Error('请在 config.local.json 中填写高德 Web 服务 Key，然后重启服务。'), { status: 503 });
+    }
+    const params = new URLSearchParams({
+      key: apiKey,
+      keywords: query,
+      region,
+      city_limit: 'true',
+      page_size: '25'
+    });
+    const url = new URL('https://restapi.amap.com/v5/place/text');
+    url.search = params.toString();
+    const response = await request(url, { signal: AbortSignal.timeout(6500) });
+    if (!response.ok) throw new Error('地点搜索服务暂时不可用。');
+    const data = await response.json();
+    if (data.status !== '1' || !Array.isArray(data.pois)) {
+      if (['10001', '10002', '10005', '10009'].includes(data.infocode)) {
+        throw new Error('高德 Web 服务 Key 无效或缺少地点搜索权限。');
+      }
+      throw new Error('地点搜索服务暂时不可用。');
+    }
+
+    const unique = new Map();
+    for (const poi of data.pois) {
+      if (typeof poi.id !== 'string' || !poi.id || typeof poi.name !== 'string' ||
+        !poi.name.trim() || typeof poi.location !== 'string') continue;
+      const values = poi.location.split(',');
+      const coords = values.map(Number);
+      if (values.length !== 2 || values.some((item) => !item.trim()) ||
+        !coords.every(Number.isFinite) || Math.abs(coords[0]) > 180 || Math.abs(coords[1]) > 90) continue;
+      const address = typeof poi.address === 'string' ? poi.address.trim() : '';
+      const district = typeof poi.adname === 'string' ? poi.adname.trim() : '';
+      unique.set(poi.id, { id: poi.id, name: poi.name.trim(), address, district, coords });
+    }
+    return [...unique.values()].sort((a, b) => Number(b.name === query) - Number(a.name === query));
+  };
+}
+
+function normalizeTransit(transit) {
+  const duration = Number(transit.cost?.duration ?? transit.duration);
+  if (!Number.isFinite(duration) || duration <= 0 || !Array.isArray(transit.segments)) return null;
+
+  const legs = [];
+  let walking = false;
+  for (const segment of transit.segments) {
+    if (Number(segment.walking?.distance) > 0 || segment.walking?.steps?.length) walking = true;
+    if (segment.taxi?.distance || segment.railway?.id) return null;
+    const alternatives = segment.bus?.buslines;
+    if (!Array.isArray(alternatives) || !alternatives.length) continue;
+    const leg = alternatives.find((item) => [item?.name, item?.departure_stop?.name, item?.arrival_stop?.name]
+      .every((value) => typeof value === 'string' && value.trim()));
+    if (!leg) return null;
+    const name = leg.name.trim();
+    const terminals = name.match(/[(（][^()（）]+?(?:--|—+|–)\s*([^()（）]+)[)）]$/);
+    const loop = name.match(/[(（]\s*(内圈|外圈|内环|外环)\s*[)）]$/);
+    const direction = terminals?.[1].trim() || loop?.[1] || null;
+    const suffix = direction ? terminals?.[0] ?? loop?.[0] : '';
+    const viaCount = /^(0|[1-9]\d*)$/.test(String(leg.via_num ?? '').trim()) ? Number(leg.via_num) : NaN;
+    // AMap's via count excludes the boarding and alighting stops.
+    const stops = Number.isSafeInteger(viaCount + 1) ? viaCount + 1 :
+      Array.isArray(leg.via_stops) ? leg.via_stops.length + 1 : null;
+    legs.push({
+      line: suffix ? name.slice(0, -suffix.length).trim() : name,
+      direction,
+      stops,
+      board: leg.departure_stop.name.trim(),
+      alight: leg.arrival_stop.name.trim()
+    });
+  }
+  return legs.length || walking ? { minutes: Math.ceil(duration / 60), legs } : null;
+}
+
+function makeTransitSearch(apiKey, request = fetch) {
+  return async (cityCode, origin, destination) => {
+    const url = new URL('https://restapi.amap.com/v5/direction/transit/integrated');
+    url.search = new URLSearchParams({
+      key: apiKey,
+      city1: cityCode,
+      city2: cityCode,
+      origin: origin.map((value) => value.toFixed(6)).join(','),
+      destination: destination.map((value) => value.toFixed(6)).join(','),
+      strategy: '7',
+      AlternativeRoute: '3',
+      show_fields: 'cost'
+    }).toString();
+    let response;
+    try {
+      response = await request(url, { signal: AbortSignal.timeout(6500) });
+    } catch (error) {
+      if (error.name === 'TimeoutError') throw new Error('高德查路线超时，请重试。');
+      throw error;
+    }
+    if (!response.ok) throw new Error('高德公交路线服务暂时不可用。');
+    const data = await response.json();
+    if (data.status !== '1') {
+      if (['10001', '10002', '10005', '10009'].includes(data.infocode)) {
+        throw new Error('高德 Web 服务 Key 无效或缺少公交路线权限。');
+      }
+      throw new Error('高德公交路线服务暂时不可用。');
+    }
+    const routes = Array.isArray(data.route?.transits) ? data.route.transits.map(normalizeTransit).filter(Boolean) : [];
+    return routes.find(({ legs }) => legs.some(({ line }) => /地铁|轨道交通|磁浮/.test(line))) ?? routes[0] ?? null;
+  };
+}
+
+function makeShareCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
+  return async (options) => {
+    if (!apiKey || !baseUrl || !model) return null;
+    const base = new URL(baseUrl);
+    if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
+      throw new Error('SILICONFLOW_BASE_URL 无效。');
+    }
+    base.pathname = `${base.pathname.replace(/\/+$/, '')}/chat/completions`;
+    const response = await request(base, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(7500),
+      body: JSON.stringify({
+        model,
+        stream: false,
+        enable_thinking: false,
+        max_tokens: 256,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content: '用简体中文写一句适合发给朋友的收尾，放在住宿出行路线列表之后。像朋友商量行程，引导一起挑住处，不超过40字。软件会插入线路、站名、目的地、分钟数和换乘信息。请勿写具体路线、地名、分钟数或未提供的数据。只返回包含 closing 字符串字段的 JSON 对象。'
+          },
+          { role: 'user', content: JSON.stringify(options) }
+        ]
+      })
+    });
+    if (!response.ok) throw new Error('AI 生成失败');
+    const data = await response.json();
+    const copy = JSON.parse(data.choices?.[0]?.message?.content || 'null');
+    const acceptable = (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 65 &&
+      !/[\r\n\d]|分钟|号线|上车|下车|换乘/.test(value);
+    return acceptable(copy?.closing) ? { closing: copy.closing.trim() } : null;
+  };
+}
+
+async function readJson(request) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 8192) throw new Error('Request body too large');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+function validCoords(coords) {
+  return Array.isArray(coords) && coords.length === 2 && coords.every(Number.isFinite) &&
+    Math.abs(coords[0]) <= 180 && Math.abs(coords[1]) <= 90;
+}
+
+function districtCoords(value) {
+  if (typeof value !== 'string') return null;
+  const parts = value.split(',');
+  if (parts.length !== 2 || parts.some((part) => !part.trim())) return null;
+  const coords = parts.map(Number);
+  return validCoords(coords) ? coords : null;
+}
+
+function districtPaths(polyline) {
+  if (typeof polyline !== 'string') return [];
+  return polyline.split('|').map((ring) => {
+    const points = [];
+    for (const value of ring.split(';')) {
+      const coords = districtCoords(value);
+      if (!coords) continue;
+      const previous = points.at(-1);
+      if (!previous || Math.hypot(coords[0] - previous[0], coords[1] - previous[1]) >= 0.00055) points.push(coords);
+    }
+    return points;
+  }).filter((ring) => ring.length >= 3);
+}
+
+function makeDistrictLookup(apiKey, request = fetch, intervalMs = 360) {
+  let nextRequestAt = 0;
+  async function lookup(code, subdistrict, extensions) {
+    const time = Math.max(nextRequestAt, Date.now());
+    nextRequestAt = time + intervalMs;
+    if (time > Date.now()) await new Promise((resolve) => setTimeout(resolve, time - Date.now()));
+    const url = new URL('https://restapi.amap.com/v3/config/district');
+    url.search = new URLSearchParams({ key: apiKey, keywords: code, subdistrict, extensions }).toString();
+    const response = await request(url, { signal: AbortSignal.timeout(6500) });
+    if (!response.ok) throw new Error('行政区查询失败');
+    const data = await response.json();
+    if (data.status !== '1' || !Array.isArray(data.districts)) throw new Error('行政区查询失败');
+    return data.districts;
+  }
+
+  return async (region) => {
+    const [city] = await lookup(region, '2', 'base');
+    const pending = Array.isArray(city?.districts) ? [...city.districts] : [];
+    const codes = new Set();
+    while (pending.length) {
+      const district = pending.shift();
+      if (district.level === 'district' && /^\d{6}$/.test(district.adcode)) codes.add(district.adcode);
+      else if (Array.isArray(district.districts)) pending.push(...district.districts);
+    }
+    if (!codes.size) throw new Error('未返回区划目录');
+
+    const districts = [];
+    let missing = 0;
+    for (const code of codes) {
+      try {
+        const boundaries = await lookup(code, '0', 'all');
+        const area = boundaries.find((item) => item.adcode === code);
+        const paths = districtPaths(area?.polyline);
+        const center = districtCoords(area?.center);
+        if (!paths.length || typeof area?.name !== 'string' || !area.name.trim()) {
+          missing++;
+          continue;
+        }
+        districts.push({ name: area.name, center, paths });
+      } catch {
+        missing++;
+      }
+    }
+    if (!districts.length) throw new Error('未返回行政区边界');
+    return { districts, missing };
+  };
+}
+
+const assets = {
+  '/': ['index.html', 'text/html'],
+  '/index.html': ['index.html', 'text/html'],
+  '/styles.css': ['styles.css', 'text/css'],
+  '/app.js': ['app.js', 'text/javascript'],
+  '/cities-data.js': ['cities-data.js', 'text/javascript'],
+  ...Object.fromEntries(Object.values(CITY_INFO).map(({ dataUrl }) =>
+    [dataUrl, [dataUrl.slice(1), 'application/json']]))
+};
+
+function json(response, status, payload) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  response.end(JSON.stringify(payload));
+}
+
+function createServer(search, options = {}) {
+  const { amapKey, storyteller } = options.config ?? loadLocalConfig();
+  search ??= makePlaceSearch(amapKey);
+  const transit = options.transit ?? (amapKey ? makeTransitSearch(amapKey) : null);
+  const writeShare = options.writeShare ?? makeShareCopy(storyteller);
+  const getDistricts = options.districts ?? (amapKey ? makeDistrictLookup(amapKey) : null);
+  return http.createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    if (['/api/routes', '/api/share'].includes(url.pathname)) {
+      if (request.method !== 'POST') return json(response, 405, { error: '请使用 POST 请求。' });
+      let body;
+      try {
+        body = await readJson(request);
+      } catch {
+        return json(response, 400, { error: '请求格式不正确。' });
+      }
+
+      if (url.pathname === '/api/share') {
+        const routeOptions = body?.options;
+        if (!Array.isArray(routeOptions) || routeOptions.length < 1 || routeOptions.length > MAX_COMPARE_STATIONS ||
+          routeOptions.some((route) => !Number.isInteger(route?.minutes) || route.minutes < 1 ||
+            !Number.isInteger(route.transfers) || route.transfers < 0)) {
+          return json(response, 400, { error: '请先查询至少一条路线。' });
+        }
+        try {
+          return json(response, 200, { copy: await writeShare(routeOptions.map(({ minutes, transfers }) => ({ minutes, transfers }))) });
+        } catch {
+          return json(response, 502, { error: 'AI 暂时不可用，可用模板导出。' });
+        }
+      }
+
+      const { cityId, stationIds, destination } = body || {};
+      if (!Object.hasOwn(CITY_INFO, cityId) || !validCoords(destination) ||
+        !Array.isArray(stationIds) || stationIds.length < 1 || stationIds.length > MAX_COMPARE_STATIONS ||
+        stationIds.some((id) => typeof id !== 'string') || new Set(stationIds).size !== stationIds.length) {
+        return json(response, 400, { error: '请选择城市、目的地和 1–3 个不同的出发站。' });
+      }
+      if (!transit) return json(response, 503, { error: '请在 config.local.json 中填写高德 Web 服务 Key，然后重启服务。' });
+      let stations;
+      try {
+        const file = path.join(__dirname, CITY_INFO[cityId].dataUrl.slice(1));
+        ({ stations } = JSON.parse(await fs.readFile(file, 'utf8')));
+      } catch {
+        return json(response, 500, { error: '读取出发站失败。' });
+      }
+      if (stationIds.some((id) => !Object.hasOwn(stations, id))) {
+        return json(response, 400, { error: '出发站不在当前城市。' });
+      }
+      const results = await Promise.all(stationIds.map(async (stationId) => {
+        try {
+          const route = await transit(TRANSIT_CITY_CODES[cityId], stations[stationId].coords, destination);
+          return { stationId, route };
+        } catch (error) {
+          const known = ['高德查路线超时，请重试。', '高德 Web 服务 Key 无效或缺少公交路线权限。'];
+          return { stationId, route: null, error: known.includes(error.message) ? error.message : '该站暂时查不到路线。' };
+        }
+      }));
+      return json(response, 200, { results });
+    }
+    if (request.method !== 'GET') return json(response, 405, { error: '仅支持 GET 请求。' });
+
+    if (url.pathname === '/api/districts') {
+      const cityId = url.searchParams.get('city');
+      if (!Object.hasOwn(CITY_INFO, cityId)) return json(response, 400, { error: '请选择已支持的城市。' });
+      if (!getDistricts) return json(response, 503, { error: '行政区查询需要配置高德 Web 服务 Key。' });
+      try {
+        return json(response, 200, await getDistricts(CITY_INFO[cityId].region));
+      } catch {
+        return json(response, 502, { error: '暂时查不到行政区界，请稍后重试。' });
+      }
+    }
+
+    if (url.pathname === '/api/places') {
+      const cityId = url.searchParams.get('city');
+      const query = url.searchParams.get('q')?.trim();
+      if (!Object.hasOwn(CITY_INFO, cityId) || !query || query.length > 80) {
+        return json(response, 400, { error: '请选择已支持的城市，并输入地点名称或地址。' });
+      }
+      try {
+        const places = await search(CITY_INFO[cityId].region, query);
+        return json(response, 200, { places });
+      } catch (error) {
+        if (error.status === 503) return json(response, 503, { error: error.message });
+        if (error.name === 'TimeoutError') return json(response, 504, { error: '地点搜索超时，请稍后重试。' });
+        const message = error.message.startsWith('高德 Web 服务 Key') ? error.message : '地点搜索服务暂时不可用。';
+        return json(response, 502, { error: message });
+      }
+    }
+
+    if (!Object.hasOwn(assets, url.pathname)) return json(response, 404, { error: '页面不存在。' });
+    const [file, type] = assets[url.pathname];
+    try {
+      const body = await fs.readFile(path.join(__dirname, file));
+      response.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Cache-Control': 'no-cache' });
+      response.end(body);
+    } catch {
+      json(response, 500, { error: '读取页面失败。' });
+    }
+  });
+}
+
+module.exports = { createServer, loadLocalConfig, makePlaceSearch, makeTransitSearch, makeShareCopy, makeDistrictLookup };
+if (require.main === module) {
+  const port = Number(process.env.PORT || '8717');
+  const config = loadLocalConfig();
+  createServer(undefined, { config }).listen(port, '127.0.0.1', () => {
+    console.log(`沿线住：http://127.0.0.1:${port}`);
+    if (!config.amapKey) {
+      console.log('实时地点和路线查询需要填写 config.local.json 中的 AMAP_WEB_SERVICE_KEY。');
+    }
+    if (!config.storyteller.apiKey || !config.storyteller.baseUrl || !config.storyteller.model) {
+      console.log('分享文案使用模板。请在 config.local.json 中确认硅基流动接口地址、模型并填写 SILICONFLOW_API_KEY。');
+    }
+  });
+}
