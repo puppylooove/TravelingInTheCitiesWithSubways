@@ -554,6 +554,35 @@ if (typeof document !== 'undefined') startApp();
 function startApp() {
   const points = new Map();
   const $ = (id) => document.getElementById(id);
+
+  // ---- 数据埋点（TelemetryDeck）----
+  const TD_APP_ID = '48F83509-FD59-4A48-BA25-E4BFA8A30571';
+  const TD_NAMESPACE = '';
+  const TD_ENDPOINT = TD_NAMESPACE
+    ? `https://nom.telemetrydeck.com/v2/namespace/${TD_NAMESPACE}/`
+    : 'https://nom.telemetrydeck.com/v2/';
+  // clientUser：匿名用户标识，本地存一个随机 UUID，每个用户终身不变
+  let tdClientUser = localStorage.getItem('td_client_user');
+  if (!tdClientUser) {
+    tdClientUser = crypto.randomUUID();
+    localStorage.setItem('td_client_user', tdClientUser);
+  }
+  function track(type, payload = {}) {
+    if (!TD_APP_ID || TD_APP_ID === 'YOUR_APP_ID') return;  // 没配置就静默跳过
+    const body = JSON.stringify([{
+      appID: TD_APP_ID,
+      clientUser: tdClientUser,
+      type,
+      payload,
+      receivedAt: new Date().toISOString()
+    }]);
+    fetch(TD_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body
+    }).catch(() => {});  // 失败静默，不能影响主流程
+  }
+
   const pages = ['city-page', 'places-page', 'results-page'].map($);
   const stepButtons = document.querySelectorAll('.steps button');
   const map = $('metro-map');
@@ -676,6 +705,7 @@ function startApp() {
 
   function loadCity({ id, stations: nextStations, lines: nextLines, places, ctrip: nextCtrip, bounds: nextBounds }) {
     if (id === cityId) return;
+    track('City.selected', { cityId: id, cityName: CITY_INFO[id]?.name ?? id });
     const nextNetwork = buildNetwork(nextStations, nextLines);
     cityId = id;
     city = CITY_INFO[id];
@@ -873,6 +903,7 @@ function startApp() {
 
   async function shareTrip() {
     if (!cityId) return;
+    track('Share.clicked', { cityId, hasHotelQuotes: Boolean(hotelQuotes?.byStation?.size) });
     const url = new URL(location.href);
     url.search = '';
     url.hash = '';
@@ -1019,9 +1050,19 @@ function startApp() {
       if (typeof text !== 'string' || !text.trim()) throw new Error('总结内容为空');
       summaryText.value = text;
       summaryStatus.textContent = '已由 AI 整理成消息，数字来自报价结果，可直接复制或再改。';
+      track('Summary.aiResult', {
+        success: true,
+        stationCount: facts.stations.length,
+        chars: text.length
+      });
     } catch (error) {
       if (summaryAiRequest !== request || error?.name === 'AbortError') return;
       summaryStatus.textContent = 'AI 暂时不可用，已用模板拼好，可直接复制。';
+      track('Summary.aiResult', {
+        success: false,
+        stationCount: facts.stations.length,
+        chars: summaryText.value.length
+      });
     } finally {
       if (summaryAiRequest === request) summaryAiRequest = undefined;
     }
@@ -1081,6 +1122,7 @@ function startApp() {
       showToast('先查询住宿报价，再分享文案。');
       return;
     }
+    track('Summary.open', { stationCount: hotelQuotes.byStation.size });
     if (typeof summaryDialog.showModal === 'function') {
       if (!summaryDialog.open) summaryDialog.showModal();
     } else {
@@ -1103,6 +1145,7 @@ function startApp() {
     try {
       await navigator.clipboard.writeText(summaryText.value);
       summaryStatus.textContent = '已复制，可以直接粘贴给别人了。';
+      track('Summary.copy', { chars: summaryText.value.length });
     } catch {
       summaryText.focus({ preventScroll: true });
       summaryText.select();
@@ -1314,9 +1357,21 @@ function startApp() {
       state.radiusMeters = radiusMeters;
       state.quote = quote;
       state.status = 'ready';
+      track('HotelQuote.stationResult', {
+        cityId, stationId, tier: Number(tier.value),
+        success: true,
+        sampleCount: quote?.sampleCount ?? 0,
+        mean: quote?.mean ?? 0,
+        unavailable: Boolean(quote?.unavailable)
+      });
     } catch (error) {
       if (stationQuote !== state || stationQuoteRequest !== request) return;
       Object.assign(state, { status: 'error', message: error.message || '暂时查不到本站报价。' });
+      track('HotelQuote.stationResult', {
+        cityId, stationId, tier: Number(tier.value),
+        success: false,
+        error: error.message?.slice(0, 100) ?? 'unknown'
+      });
     } finally {
       if (stationQuoteRequest === request) {
         stationQuoteRequest = undefined;
