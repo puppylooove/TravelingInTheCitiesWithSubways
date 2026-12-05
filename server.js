@@ -615,8 +615,11 @@ async function hotelQuotesResponse(request, response, getQuotes) {
       const quote = await getQuotes({ city: name, stationId, stationName: stationName.endsWith('站') ? stationName : `${stationName}地铁站`, coords, checkIn, checkOut, tier });
       return { stationId, ...quote };
     } catch (error) {
-      // CLI errors can contain the upstream response. Log metadata only.
-      console.warn('FlyAI hotel lookup failed', { city, stationId, code: error.code === 'MODULE_NOT_FOUND' ? 'cli_missing' : 'lookup_failed' });
+      console.warn('FlyAI hotel lookup failed', { city, stationId, stationName: stations[stationId]?.name,
+        code: error.code === 'MODULE_NOT_FOUND' ? 'cli_missing' : 'lookup_failed',
+        message: error?.message?.slice(0, 300) || String(error).slice(0, 300),
+        stderr: (error?.stderr || '').toString().slice(0, 300)
+      });
       return { stationId, unavailable: true };
     }
   }
