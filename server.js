@@ -9,10 +9,12 @@ const MAX_COMPARE_STATIONS = 3;
 
 function loadLocalConfig(file = path.join(__dirname, 'config.local.json'), env = process.env) {
   let local = {};
-  try {
-    local = JSON.parse(readFileSync(file, 'utf8'));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error('无法读取 config.local.json，请检查文件和 JSON 格式。');
+  if (env.RENDER !== 'true') {
+    try {
+      local = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error('无法读取 config.local.json，请检查文件和 JSON 格式。');
+    }
   }
   if (!local || typeof local !== 'object' || Array.isArray(local)) {
     throw new Error('config.local.json 必须包含一个 JSON 对象。');
@@ -37,7 +39,7 @@ function loadLocalConfig(file = path.join(__dirname, 'config.local.json'), env =
 function makePlaceSearch(apiKey, request = fetch) {
   return async (region, query) => {
     if (!apiKey) {
-      throw Object.assign(new Error('请在 config.local.json 中填写高德 Web 服务 Key，然后重启服务。'), { status: 503 });
+      throw Object.assign(new Error('服务端尚未配置地点搜索所需的高德 Web 服务 Key。'), { status: 503 });
     }
     const params = new URLSearchParams({
       key: apiKey,
@@ -316,7 +318,7 @@ function createServer(search, options = {}) {
         stationIds.some((id) => typeof id !== 'string') || new Set(stationIds).size !== stationIds.length) {
         return json(response, 400, { error: '请选择城市、目的地和 1–3 个不同的出发站。' });
       }
-      if (!transit) return json(response, 503, { error: '请在 config.local.json 中填写高德 Web 服务 Key，然后重启服务。' });
+      if (!transit) return json(response, 503, { error: '服务端尚未配置路线查询所需的高德 Web 服务 Key。' });
       let stations;
       try {
         const file = path.join(__dirname, CITY_INFO[cityId].dataUrl.slice(1));
@@ -383,14 +385,15 @@ function createServer(search, options = {}) {
 module.exports = { createServer, loadLocalConfig, makePlaceSearch, makeTransitSearch, makeShareCopy, makeDistrictLookup };
 if (require.main === module) {
   const port = Number(process.env.PORT || '8717');
+  const host = process.env.RENDER === 'true' ? '0.0.0.0' : '127.0.0.1';
   const config = loadLocalConfig();
-  createServer(undefined, { config }).listen(port, '127.0.0.1', () => {
-    console.log(`沿线住：http://127.0.0.1:${port}`);
+  createServer(undefined, { config }).listen(port, host, () => {
+    console.log(`沿线住：http://${host}:${port}`);
     if (!config.amapKey) {
-      console.log('实时地点和路线查询需要填写 config.local.json 中的 AMAP_WEB_SERVICE_KEY。');
+      console.log('未配置 AMAP_WEB_SERVICE_KEY，实时搜索、行政区和路线查询不可用。');
     }
     if (!config.storyteller.apiKey || !config.storyteller.baseUrl || !config.storyteller.model) {
-      console.log('分享文案使用模板。请在 config.local.json 中确认硅基流动接口地址、模型并填写 SILICONFLOW_API_KEY。');
+      console.log('硅基流动配置不完整，分享文案将使用模板。');
     }
   });
 }

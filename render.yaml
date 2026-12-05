@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: yanxianzhu
+    runtime: node
+    plan: free
+    buildCommand: node --check server.js && node --check app.js
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: SKIP_INSTALL_DEPS
+        value: "true"
+      - key: AMAP_WEB_SERVICE_KEY
+        sync: false
+      - key: SILICONFLOW_API_KEY
+        sync: false
+      - key: SILICONFLOW_BASE_URL
+        value: https://api.siliconflow.cn/v1
+      - key: STORYTELLER_MODEL_BUILD
+        value: Pro/deepseek-ai/DeepSeek-V3.2

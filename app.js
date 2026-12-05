@@ -680,14 +680,30 @@ function startApp() {
     if (comparisonStations.size && !points.size) $('compare-feedback').textContent = '先添加一个目的地，再查询路线。';
   }
 
-  async function postJson(url, payload, signal) {
-    const response = await fetch(url, {
+  async function requestJson(url, options, fallback) {
+    let response;
+    try {
+      response = await fetch(url, options);
+    } catch (error) {
+      if (error.name === 'AbortError') throw error;
+      throw new Error(fallback);
+    }
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      if (response.ok || response.status === 404 || response.status === 405) {
+        throw new Error('当前网址未连接到实时服务，请使用完整的试用链接。');
+      }
+      throw new Error(fallback);
+    }
+    const body = await response.json().catch(() => { throw new Error(fallback); });
+    if (!response.ok) throw new Error(body?.error || fallback);
+    return body;
+  }
+
+  function postJson(url, payload, signal) {
+    return requestJson(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload), signal
-    });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || '请求失败，请重试。');
-    return body;
+    }, '实时服务暂时不可用，请稍后重试。');
   }
 
   $('compare-destination').addEventListener('change', () => {
@@ -834,13 +850,8 @@ function startApp() {
       searchRequest = request;
       try {
         const params = new URLSearchParams({ city: id, q: query });
-        const response = await fetch(`/api/places?${params}`, { signal: request.signal });
-        const body = await response.json();
+        const body = await requestJson(`/api/places?${params}`, { signal: request.signal }, '实时搜索暂时不可用，请重试。');
         if (searchRequest !== request) return;
-        if (!response.ok) {
-          $('point-feedback').textContent = body.error || '实时搜索暂时不可用。';
-          return;
-        }
         $('point-feedback').textContent = body.places.length
           ? '选择地点时请核对分店地址。'
           : '没有找到匹配地点，可尝试街道名称或在地图上落点。';
@@ -849,7 +860,7 @@ function startApp() {
         })), local);
       } catch (error) {
         if (searchRequest === request && error.name !== 'AbortError') {
-          $('point-feedback').textContent = '实时搜索暂时不可用，请重试。';
+          $('point-feedback').textContent = error.message || '实时搜索暂时不可用，请重试。';
         }
       }
     }, delay);
@@ -902,11 +913,8 @@ function startApp() {
     feedback.hidden = !message;
   }
 
-  async function loadDistricts(id) {
-    const response = await fetch(`/api/districts?city=${encodeURIComponent(id)}`);
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.error || '暂时无法加载行政区。');
-    return body;
+  function loadDistricts(id) {
+    return requestJson(`/api/districts?city=${encodeURIComponent(id)}`, undefined, '暂时无法加载行政区。');
   }
 
   districtToggle.addEventListener('click', async () => {
