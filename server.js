@@ -50,11 +50,26 @@ function makePlaceSearch(apiKey, request = fetch) {
     });
     const url = new URL('https://restapi.amap.com/v5/place/text');
     url.search = params.toString();
-    const response = await request(url, { signal: AbortSignal.timeout(6500) });
-    if (!response.ok) throw new Error('地点搜索服务暂时不可用。');
-    const data = await response.json();
-    if (data.status !== '1' || !Array.isArray(data.pois)) {
-      if (['10001', '10002', '10005', '10009'].includes(data.infocode)) {
+    let response;
+    try {
+      response = await request(url, { signal: AbortSignal.timeout(6500) });
+    } catch (error) {
+      const causeCode = error?.cause?.code;
+      console.warn('AMap place search transport failure', JSON.stringify({
+        error: error?.name === 'TimeoutError' ? 'timeout' : 'network',
+        causeCode: typeof causeCode === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(causeCode) ? causeCode : undefined
+      }));
+      throw error;
+    }
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.status !== '1' || !Array.isArray(data.pois)) {
+      const code = String(data?.infocode ?? '');
+      const infocode = /^\d{5}$/.test(code) ? code : undefined;
+      const info = typeof data?.info === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(data.info) ? data.info : undefined;
+      console.warn('AMap place search upstream failure', JSON.stringify({
+        httpStatus: response.status, infocode, info, invalidJson: data === null || undefined
+      }));
+      if (response.ok && ['10001', '10002', '10005', '10009'].includes(infocode)) {
         throw new Error('高德 Web 服务 Key 无效或缺少地点搜索权限。');
       }
       throw new Error('地点搜索服务暂时不可用。');
