@@ -556,8 +556,8 @@ function startApp() {
   const $ = (id) => document.getElementById(id);
 
   // ---- 数据埋点（TelemetryDeck）----
-  const TD_APP_ID = '48F83509-FD59-4A48-BA25-E4BFA8A30571';
-  const TD_NAMESPACE = '';
+  const TD_APP_ID = '48F83509-FD59-4A48-BA25-E4BFA8A30571';       // 注册后替换
+  const TD_NAMESPACE = 'com.puppylooove'; // dashboard 里找，没有就留空字符串
   const TD_ENDPOINT = TD_NAMESPACE
     ? `https://nom.telemetrydeck.com/v2/namespace/${TD_NAMESPACE}/`
     : 'https://nom.telemetrydeck.com/v2/';
@@ -568,7 +568,7 @@ function startApp() {
     localStorage.setItem('td_client_user', tdClientUser);
   }
   function track(type, payload = {}) {
-    if (!TD_APP_ID || TD_APP_ID === 'YOUR_APP_ID') return;  // 没配置就静默跳过
+    if (!TD_APP_ID || TD_APP_ID === '48F83509-FD59-4A48-BA25-E4BFA8A30571') return;  // 没配置就静默跳过
     const body = JSON.stringify([{
       appID: TD_APP_ID,
       clientUser: tdClientUser,
