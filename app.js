@@ -68,12 +68,17 @@ function buildNetwork(stations, lines) {
     return results;
   }
 
-  function nearest([lon, lat]) {
+  function distanceFrom([lon, lat]) {
+    const longitudeScale = Math.cos(lat * Math.PI / 180);
+    return ([x, y]) => ((x - lon) * longitudeScale) ** 2 + (y - lat) ** 2;
+  }
+
+  function nearest(coords, stationIds = Object.keys(stations)) {
     let closest;
     let smallest = Infinity;
-    const longitudeScale = Math.cos(lat * Math.PI / 180);
-    for (const [stationId, { coords: [x, y] }] of Object.entries(stations)) {
-      const distance = ((x - lon) * longitudeScale) ** 2 + (y - lat) ** 2;
+    const distanceTo = distanceFrom(coords);
+    for (const stationId of stationIds) {
+      const distance = distanceTo(stations[stationId].coords);
       if (distance < smallest) {
         closest = stationId;
         smallest = distance;
@@ -106,7 +111,24 @@ function buildNetwork(stations, lines) {
     return recommendations.sort((a, b) => a.total - b.total || a.longest - b.longest || b.direct - a.direct);
   }
 
-  return { rank, routes, nearest };
+  function rankFrom(coords, destinations) {
+    const distanceTo = distanceFrom(coords);
+    const nearby = lines.map((line) => {
+      const stationId = nearest(coords, lineStations.get(line.id));
+      return { line, stationId, distance: distanceTo(stations[stationId].coords) };
+    }).sort((a, b) => a.distance - b.distance).slice(0, 3);
+    if (!destinations.length) return nearby;
+    for (const candidate of nearby) {
+      const fromStation = routes(candidate.line.id, candidate.stationId);
+      candidate.total = destinations.reduce((sum, point) => {
+        const route = fromStation.get(point.stationId);
+        return sum + (route ? score(route) : Infinity);
+      }, 0);
+    }
+    return nearby.sort((a, b) => a.total - b.total || a.distance - b.distance);
+  }
+
+  return { rank, rankFrom, routes, nearest };
 }
 
 function ctripSearchQuery(cityName, stationName) {
@@ -197,19 +219,54 @@ function routeSteps({ legs }) {
   return steps;
 }
 
-function formatRoute(route) {
-  return routeSteps(route).map(({ label, title, detail }) =>
+function formatSteps(steps) {
+  return steps.map(({ label, title, detail }) =>
     `【${label}】${title}${detail ? `｜${detail}` : ''}`).join('\n') || '步行可到';
 }
 
+function formatRoute(route) {
+  return formatSteps(routeSteps(route));
+}
+
+const ACCESS_MODE_NAMES = { walking: '步行', bicycling: '骑行', driving: '驾车' };
+const formatDuration = (seconds) => Number.isFinite(seconds) ? `约 ${Math.ceil(seconds / 60)} 分钟` : '耗时待确认';
+
+function formatDistance(meters) {
+  if (!Number.isFinite(meters)) return '距离待确认';
+  return meters < 1000 ? `${Math.round(meters)} 米` : `${Math.round(meters / 100) / 10} 公里`;
+}
+
+function comparisonMinutes(route) {
+  if (!route.access) return route.minutes;
+  const parts = [route.access.first.seconds, route.metroSeconds, route.access.last.seconds];
+  return parts.every(Number.isFinite) ? Math.ceil(parts.reduce((sum, seconds) => sum + seconds, 0) / 60) : null;
+}
+
+function tripSections(route, origin, destination) {
+  const board = route.legs[0].board;
+  const alight = route.legs.at(-1).alight;
+  const section = (label, from, to, detail, steps) => ({ label, from, to, title: `${from} → ${to}`, detail, steps });
+  const accessDetail = ({ mode, seconds, meters }) => `${ACCESS_MODE_NAMES[mode]} · ${formatDuration(seconds)} · ${formatDistance(meters)}`;
+  return [
+    section('出发接驳', origin, board, accessDetail(route.access.first)),
+    section('地铁', board, alight, formatDuration(route.metroSeconds), routeSteps(route)),
+    section('到达接驳', alight, destination, accessDetail(route.access.last))
+  ];
+}
+
 function formatShareMessage(destination, results, copy = null) {
-  const routes = results.map(({ name, route }) =>
-    route ? `从${name}附近出发，约 ${route.minutes} 分钟\n${formatRoute(route)}` :
-      `从${name}出发的路线还待确认。`);
+  const routes = results.map(({ name, route, originName }) => {
+    if (!route) return `从${name}出发的路线还待确认。`;
+    if (!route.access) return `从${name}附近出发，约 ${route.minutes} 分钟\n${formatRoute(route)}`;
+    const minutes = comparisonMinutes(route);
+    const sections = tripSections(route, originName, destination).map(({ label, title, detail, steps }) =>
+      `【${label}】${title} · ${detail}${steps ? `\n${formatSteps(steps)}` : ''}`);
+    return [`经${name}出发，${minutes === null ? '总耗时待确认' : `总耗时约 ${minutes} 分钟`}`, ...sections].join('\n');
+  });
   return [`目的地：${destination}`, ...routes, copy?.closing || '我们可以结合住宿价格选一个方便的站。'].join('\n\n');
 }
 
-if (typeof module !== 'undefined') module.exports = { buildNetwork, getCtripStay, routeSteps, formatRoute, formatShareMessage, groupLineSections };
+if (typeof module !== 'undefined') module.exports = { buildNetwork, getCtripStay, routeSteps, formatRoute, formatShareMessage, comparisonMinutes, groupLineSections };
 if (typeof document !== 'undefined') startApp();
 
 function startApp() {
@@ -217,6 +274,9 @@ function startApp() {
   const $ = (id) => document.getElementById(id);
   const pages = ['city-page', 'places-page', 'results-page'].map($);
   const map = $('metro-map');
+  const styles = getComputedStyle(map);
+  const pointColors = Object.fromEntries(['origin', 'boarding', 'place', 'added', 'preview', 'preview-label'].map((role) =>
+    [role, styles.getPropertyValue(`--map-${role}`).trim()]));
   const stationTooltip = $('station-tooltip');
   const districtToggle = $('district-toggle');
   const districtLayers = new Map();
@@ -227,6 +287,7 @@ function startApp() {
   const view = { zoom: 1, x: 0, y: 0 };
   const checkboxes = new Map();
   const comparisonStations = new Set();
+  const accessRequests = new Map();
   let cityId;
   let city;
   let stations;
@@ -252,6 +313,7 @@ function startApp() {
   let activeStationId = '';
   let routeRequest;
   let shareRequest;
+  let shareStationId;
   let comparedDestination = '';
   let comparedRoutes = [];
 
@@ -351,6 +413,9 @@ function startApp() {
     $('recommendation-scope').value = '';
     comparisonStations.clear();
     $('compare-destination').replaceChildren();
+    $('compare-origin').value = '';
+    $('compare-first-mode').value = 'walking';
+    $('compare-last-mode').value = 'walking';
     invalidateComparison();
     syncComparison();
     recommendation = [];
@@ -436,8 +501,7 @@ function startApp() {
 
   function updatePlaces() {
     for (const [name, input] of checkboxes) input.checked = points.has(name);
-    $('selection-count').textContent = points.size ? `已选 ${points.size} 个地点` : '请选择至少一个地点';
-    $('show-results').disabled = points.size === 0;
+    $('selection-count').textContent = points.size ? `已选 ${points.size} 个地点` : '自己添加景点';
     $('select-all').disabled = [...checkboxes.keys()].every((name) => points.has(name));
     $('clear-all').disabled = points.size === 0;
   }
@@ -455,9 +519,23 @@ function startApp() {
   $('line-picker').addEventListener('change', () => openLine($('line-picker').value));
   const recommendationScope = $('recommendation-scope');
   recommendationScope.addEventListener('change', () => {
+    syncTripPointColors();
+    syncComparison(recommendationScope.value);
     refreshRecommendations();
     drawMap(map);
   });
+
+  function pointRole(id, point) {
+    if (id === recommendationScope.value) return 'origin';
+    return point.added ? 'added' : 'place';
+  }
+
+  function syncTripPointColors() {
+    for (const chip of $('trip-points').querySelectorAll('[data-point-id]')) {
+      const id = chip.dataset.pointId;
+      chip.dataset.pointRole = pointRole(id, points.get(id));
+    }
+  }
 
   function resultText(route) {
     if (!route) return '暂无可用地铁路线';
@@ -467,7 +545,7 @@ function startApp() {
 
   function updateResults() {
     const previousScope = recommendationScope.value;
-    recommendationScope.replaceChildren(new Option('全部地点', ''), ...[...points].map(([id, point]) =>
+    recommendationScope.replaceChildren(new Option('未选出发地点', ''), ...[...points].map(([id, point]) =>
       new Option(point.address ? `${point.name} · ${point.address}` : point.name, id)));
     recommendationScope.value = points.has(previousScope) ? previousScope : '';
     recommendationScope.disabled = !points.size;
@@ -478,10 +556,12 @@ function startApp() {
         updateResults();
         $('add-point').focus();
       });
+      chip.dataset.pointId = id;
       chip.setAttribute('aria-label', `移除${point.name}${point.address ? ` · ${point.address}` : ''}`);
       if (point.address) chip.title = point.address;
       $('trip-points').append(chip);
     }
+    syncTripPointColors();
     if (!points.size) $('trip-points').append(element('span', '添加地点后即可查看推荐。'));
     refreshRecommendations();
     renderStations();
@@ -490,21 +570,26 @@ function startApp() {
   }
 
   function refreshRecommendations() {
-    const target = points.get(recommendationScope.value);
-    recommendation = network.rank(target ? [target] : [...points.values()]).slice(0, 3);
-    $('recommendation-title').textContent = target ? `去${target.name}的推荐线路` : '推荐线路';
+    const originId = recommendationScope.value;
+    const origin = points.get(originId);
+    const destinations = [...points].filter(([id]) => id !== originId).map(([, point]) => point);
+    recommendation = origin ? network.rankFrom(origin.coords, destinations) : network.rank(destinations).slice(0, 3);
+    $('recommendation-title').textContent = origin ? `从${origin.name}出发` : '推荐线路';
+    $('recommendation-note').textContent = origin
+      ? destinations.length ? '列出附近线路各自最近的车站，按到其他地点的站数和换乘排序。' : '按出发地点到各线路最近车站的直线距离排序。'
+      : '按乘坐站数和换乘次数估算，未计入步行和候车。';
     renderRecommendations();
   }
 
   function renderRecommendations() {
     $('recommendations').replaceChildren();
     if (!recommendation.length) return;
-    for (const { line, stationId, direct } of recommendation) {
+    const stationPrefix = recommendationScope.value ? '最近' : '候选';
+    for (const { line, stationId } of recommendation) {
       const card = button(undefined, 'recommendation', () => openLine(line.id, stationId, true));
       card.style.setProperty('--line-color', line.color);
       card.setAttribute('aria-pressed', String(activeLine === line.id));
-      card.append(element('strong', line.id), element('span', `优先看 ${stations[stationId].name}`),
-        element('span', `${direct} / ${recommendationScope.value ? 1 : points.size} 个地点无需换乘`));
+      card.append(element('strong', line.id), element('span', `${stationPrefix}：${stationLabel(stations[stationId].name)}`));
       $('recommendations').append(card);
     }
   }
@@ -587,7 +672,6 @@ function startApp() {
     updateCompareStationButton(comparison);
     const actions = element('div', undefined, 'actions');
     actions.append(listing, comparison);
-    detail.append(actions);
     const row = element('div', undefined, 'city-input');
     const input = element('input');
     input.value = stay.query ?? ctripSearchQuery(city.name, stationName);
@@ -606,8 +690,7 @@ function startApp() {
       }
     });
     row.append(input, copy);
-    const ctripHint = stay.query ? '打开携程城市页后，粘贴下面的站点搜索词。' : `携程链接已带上「${stationLabel}」的位置筛选，也可以复制站名搜索。`;
-    detail.append(element('p', ctripHint, 'station-notes'), row, status);
+    detail.append(row, status, element('p', '先复制城市和站名，再打开携程，粘贴搜索', 'station-notes'), actions);
     detail.append(element('p', '酒店和民宿的房型、价格及可订状态以携程为准。', 'station-notes'));
     const routes = network.routes(activeLine, activeStationId);
     if (points.size) {
@@ -621,15 +704,19 @@ function startApp() {
 
   function updateCompareStationButton(toggle) {
     const selected = comparisonStations.has(activeStationId);
-    toggle.textContent = selected ? '移出路线对比' : '加入路线对比';
+    toggle.textContent = selected ? '移出候选上车站' : '设为候选上车站';
     toggle.setAttribute('aria-pressed', String(selected));
+  }
+
+  function stationLabel(name) {
+    return name.endsWith('站') ? name : `${name}站`;
   }
 
   function toggleComparison(stationId) {
     if (comparisonStations.has(stationId)) comparisonStations.delete(stationId);
     else if (comparisonStations.size < MAX_COMPARE_STATIONS) comparisonStations.add(stationId);
     else {
-      $('compare-feedback').textContent = '最多比较 3 个出发站，可以移除一站后再添加。';
+      $('compare-feedback').textContent = '最多比较 3 个候选上车站，可以移除一站后再添加。';
       $('compare-panel').scrollIntoView({ block: 'nearest' });
       return false;
     }
@@ -638,35 +725,56 @@ function startApp() {
     return true;
   }
 
-  function invalidateComparison() {
-    routeRequest?.abort();
+  function clearShareDraft() {
     shareRequest?.abort();
-    routeRequest = undefined;
     shareRequest = undefined;
-    comparedDestination = '';
-    comparedRoutes = [];
-    $('compare-results').replaceChildren();
-    $('compare-feedback').textContent = '';
-    $('share-generate').hidden = true;
     $('share-generate').disabled = false;
     $('share-panel').hidden = true;
     $('share-message').value = '';
     $('share-feedback').textContent = '';
   }
 
-  function syncComparison() {
+  function invalidateComparison() {
+    routeRequest?.abort();
+    routeRequest = undefined;
+    for (const request of accessRequests.values()) request.abort();
+    accessRequests.clear();
+    comparedDestination = '';
+    comparedRoutes = [];
+    shareStationId = undefined;
+    $('compare-results').replaceChildren();
+    $('compare-feedback').textContent = '';
+    $('share-generate').hidden = true;
+    clearShareDraft();
+  }
+
+  function syncComparison(preferredOrigin) {
     const picker = $('compare-destination');
-    const prior = picker.value;
-    picker.replaceChildren(...[...points].map(([id, point]) =>
-      new Option(point.address ? `${point.name} · ${point.address}` : point.name, id)));
-    if (points.has(prior)) picker.value = prior;
-    else if (prior) invalidateComparison();
+    const originPicker = $('compare-origin');
+    for (const select of [originPicker, picker]) {
+      const prior = select.value;
+      const choices = [...points].map(([id, point]) =>
+        new Option(point.address ? `${point.name} · ${point.address}` : point.name, id));
+      if (select === originPicker) {
+        const placeholder = new Option('请选择出发点', '');
+        placeholder.disabled = true;
+        placeholder.hidden = true;
+        choices.unshift(placeholder);
+      }
+      select.replaceChildren(...choices);
+      if (select === originPicker) {
+        select.value = [preferredOrigin, prior, recommendationScope.value].find((id) => points.has(id)) ?? '';
+      } else if (points.has(prior)) select.value = prior;
+      if (select.value !== prior && (prior || select === originPicker)) invalidateComparison();
+    }
+    $('compare-access').hidden = !originPicker.value;
+    $('compare-access').disabled = Boolean(routeRequest);
 
     $('compare-panel').hidden = !comparisonStations.size;
-    $('compare-run').disabled = Boolean(routeRequest) || !comparisonStations.size || !points.size;
+    $('compare-run').disabled = Boolean(routeRequest) || !comparisonStations.size || !originPicker.value || !picker.value;
     $('compare-stations').replaceChildren();
     for (const stationId of comparisonStations) {
-      const name = stations[stationId].name;
+      const name = stationLabel(stations[stationId].name);
       const chip = button(name, 'chip trip-chip', () => {
         toggleComparison(stationId);
         const toggle = $('compare-station-toggle');
@@ -674,10 +782,12 @@ function startApp() {
         if ($('compare-panel').hidden) toggle?.focus();
         else ($('compare-stations').querySelector('button') || picker).focus();
       });
-      chip.setAttribute('aria-label', `移除出发站${name}`);
+      chip.setAttribute('aria-label', `移除候选上车站${name}`);
       $('compare-stations').append(chip);
     }
-    if (comparisonStations.size && !points.size) $('compare-feedback').textContent = '先添加一个目的地，再查询路线。';
+    if (comparisonStations.size && !originPicker.value) {
+      $('compare-feedback').textContent = points.size ? '请选择出发点。' : '先添加出发点和目的地，再查询路线。';
+    }
   }
 
   async function requestJson(url, options, fallback) {
@@ -706,67 +816,196 @@ function startApp() {
     }, '实时服务暂时不可用，请稍后重试。');
   }
 
-  $('compare-destination').addEventListener('change', () => {
-    invalidateComparison();
-    syncComparison();
-  });
+  function renderRouteSteps(container, steps) {
+    const list = element('ol', undefined, 'route-steps');
+    for (const { kind, label, title, detail } of steps) {
+      const row = element('li', undefined, `route-step route-step-${kind}`);
+      const text = element('div');
+      text.append(element(kind === 'ride' ? 'strong' : 'span', title));
+      if (detail) text.append(element('div', detail, 'route-step-detail'));
+      row.append(element('span', label, 'route-step-label'), text);
+      list.append(row);
+    }
+    container.append(list);
+  }
+
+  function syncShareCards() {
+    for (const control of $('compare-results').querySelectorAll('.route-card-select')) {
+      const included = !shareStationId || control.dataset.stationId === shareStationId;
+      control.setAttribute('aria-pressed', String(included));
+      control.closest('.route-card').classList.toggle('route-card-included', included);
+    }
+  }
+
+  function selectShareCard(stationId) {
+    shareStationId = shareStationId === stationId ? undefined : stationId;
+    syncShareCards();
+    const wasGenerating = Boolean(shareRequest);
+    shareRequest?.abort();
+    shareRequest = undefined;
+    $('share-generate').disabled = Boolean(accessRequests.size);
+    if (wasGenerating || !$('share-panel').hidden) {
+      $('share-feedback').textContent = '路线选择已更改，点击「生成分享文案」更新。';
+    }
+  }
+
+  function renderAccessEndpoints(section, from, to, detail) {
+    const feedback = element('p', undefined, 'station-notes trip-copy-feedback');
+    feedback.setAttribute('role', 'status');
+    const copyName = (name) => {
+      const control = button(name, 'trip-copy-name', async () => {
+        try {
+          await navigator.clipboard.writeText(name);
+          feedback.textContent = `已复制：${name}`;
+        } catch {
+          feedback.textContent = `复制失败，请手动复制：${name}`;
+        }
+      });
+      control.setAttribute('aria-label', `复制${name}`);
+      return control;
+    };
+    const row = element('p');
+    row.append(copyName(from), ' → ', copyName(to));
+    section.append(row, element('p', detail), feedback);
+  }
+
+  function renderComparedRoutes() {
+    const cards = [];
+    for (const { stationId, name, route, error, originName } of comparedRoutes) {
+      const card = element('article', undefined, 'route-card');
+      const board = route?.legs[0]?.board;
+      const title = board ? `从${stationLabel(board)}上车` : `从${stationLabel(name)}出发`;
+      const heading = element('h3');
+      card.append(heading);
+      if (!route) {
+        heading.textContent = title;
+        card.append(element('p', error || '暂无可用路线。'));
+      } else {
+        const control = button(title, 'route-card-select', () => selectShareCard(stationId));
+        control.dataset.stationId = stationId;
+        control.setAttribute('aria-label', `分享${title}的路线`);
+        control.disabled = Boolean(accessRequests.size);
+        heading.append(control);
+        const transfers = route.legs.length ? ` · ${route.legs.length > 1 ? `换乘 ${route.legs.length - 1} 次` : '直达'}` : '';
+        const minutes = comparisonMinutes(route);
+        const total = route.access ? minutes === null ? '总耗时待确认' : `总耗时约 ${minutes} 分钟` : `约 ${minutes} 分钟`;
+        card.append(element('p', total + transfers));
+        if (route.access) {
+          const sections = element('ol', undefined, 'trip-sections');
+          for (const { label, from, to, title, detail, steps } of tripSections(route, originName, comparedDestination)) {
+            const section = element('li', undefined, 'trip-section');
+            section.append(element('h4', label));
+            if (steps) {
+              section.append(element('p', title), element('p', detail));
+              renderRouteSteps(section, steps);
+            } else renderAccessEndpoints(section, from, to, detail);
+            sections.append(section);
+          }
+          card.append(sections);
+        } else if (route.legs.length) renderRouteSteps(card, routeSteps(route));
+        else card.append(element('p', formatRoute(route)));
+      }
+      cards.push(card);
+    }
+    $('compare-results').replaceChildren(...cards);
+    syncShareCards();
+    const count = comparedRoutes.filter(({ route }) => route).length;
+    const incomplete = comparedRoutes.some(({ route }) => route && comparisonMinutes(route) === null);
+    $('compare-feedback').textContent = accessRequests.size ? '正在更新接驳耗时…' :
+      count ? `已查到 ${count} 条到 ${comparedDestination} 的路线。${incomplete ? '部分路段耗时暂不可用。' : ''}` :
+        '这次没有查到可用路线，请更换出发站或重试。';
+    $('share-generate').hidden = !count;
+    $('share-generate').disabled = Boolean(accessRequests.size || shareRequest);
+  }
+
+  for (const id of ['compare-origin', 'compare-destination']) {
+    $(id).addEventListener('change', () => {
+      invalidateComparison();
+      syncComparison();
+    });
+  }
+
+  async function updateAccess(side, mode) {
+    const routes = comparedRoutes.filter(({ route }) => route?.access).map(({ route }) => route);
+    if (!routes.length) return;
+    accessRequests.get(side)?.abort();
+    accessRequests.delete(side);
+    clearShareDraft();
+    for (const route of routes) route.access[side] = { ...route.access[side], mode, seconds: null, meters: null };
+    const routable = routes.filter(({ access }) => access[side].from && access[side].to);
+    if (!routable.length) {
+      renderComparedRoutes();
+      return;
+    }
+    const request = new AbortController();
+    accessRequests.set(side, request);
+    renderComparedRoutes();
+    let feedback;
+    try {
+      const { results } = await postJson('/api/access-legs', {
+        mode, legs: routable.map(({ access }) => {
+          const { from, to } = access[side];
+          return { from, to };
+        })
+      }, request.signal);
+      if (accessRequests.get(side) !== request) return;
+      routable.forEach((route, index) => { route.access[side] = results[index]; });
+    } catch (error) {
+      feedback = error.message;
+    } finally {
+      if (accessRequests.get(side) === request) {
+        accessRequests.delete(side);
+        renderComparedRoutes();
+        if (feedback && !accessRequests.size) $('compare-feedback').textContent = feedback;
+      }
+    }
+  }
+
+  $('compare-first-mode').addEventListener('change', (event) => updateAccess('first', event.target.value));
+  $('compare-last-mode').addEventListener('change', (event) => updateAccess('last', event.target.value));
   $('compare-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    const origin = points.get($('compare-origin').value);
     const destination = points.get($('compare-destination').value);
-    if (!destination || !comparisonStations.size || routeRequest) return;
+    if (!origin || !destination || !comparisonStations.size || routeRequest) return;
+    if (origin === destination) {
+      $('compare-feedback').textContent = '请选择不同的出发点和目的地。';
+      return;
+    }
     invalidateComparison();
     const request = new AbortController();
     routeRequest = request;
     $('compare-run').disabled = true;
+    $('compare-access').disabled = true;
     $('compare-feedback').textContent = '正在查询高德路线…';
     try {
       const { results } = await postJson('/api/routes', {
-        cityId, stationIds: [...comparisonStations], destination: destination.coords
+        cityId, stationIds: [...comparisonStations], destination: destination.coords,
+        origin: origin.coords,
+        firstMode: $('compare-first-mode').value,
+        lastMode: $('compare-last-mode').value
       }, request.signal);
       if (routeRequest !== request) return;
       comparedDestination = destination.name;
-      comparedRoutes = results.map((item) => ({ ...item, name: stations[item.stationId].name }));
-      for (const { name, route, error } of comparedRoutes) {
-        const card = element('article', undefined, 'route-card');
-        card.append(element('h3', name));
-        if (route) {
-          const mode = route.legs.length ? ` · ${route.legs.length > 1 ? `换乘 ${route.legs.length - 1} 次` : '直达'}` : '';
-          card.append(element('p', `约 ${route.minutes} 分钟${mode}`));
-          const steps = routeSteps(route);
-          if (steps.length) {
-            const list = element('ol', undefined, 'route-steps');
-            for (const { kind, label, title, detail } of steps) {
-              const row = element('li', undefined, `route-step route-step-${kind}`);
-              const text = element('div');
-              text.append(element(kind === 'ride' ? 'strong' : 'span', title));
-              if (detail) text.append(element('div', detail, 'route-step-detail'));
-              row.append(element('span', label, 'route-step-label'), text);
-              list.append(row);
-            }
-            card.append(list);
-          } else card.append(element('p', formatRoute(route)));
-        } else card.append(element('p', error || '暂无可用路线。'));
-        $('compare-results').append(card);
-      }
-      const count = comparedRoutes.filter(({ route }) => route).length;
-      $('compare-feedback').textContent = count
-        ? `已查到 ${count} 条到 ${comparedDestination} 的路线。`
-        : '这次没有查到可用路线，请更换出发站或重试。';
-      $('share-generate').hidden = !count;
+      comparedRoutes = results.map((item) => ({ ...item, name: stations[item.stationId].name, originName: origin.name }));
+      renderComparedRoutes();
     } catch (error) {
       if (routeRequest === request) $('compare-feedback').textContent = error.message || '路线查询失败，请重试。';
     } finally {
       if (routeRequest === request) {
         routeRequest = undefined;
         $('compare-run').disabled = false;
+        $('compare-access').disabled = false;
       }
     }
   });
 
-  $('share-generate').addEventListener('click', async () => {
-    const options = comparedRoutes.filter(({ route }) => route).map(({ route }) =>
-      ({ minutes: route.minutes, transfers: Math.max(0, route.legs.length - 1) }));
-    if (!options.length || shareRequest) return;
+  async function generateShareMessage() {
+    const routes = comparedRoutes.filter(({ stationId, route }) => route && (!shareStationId || shareStationId === stationId));
+    if (!routes.length || shareRequest || accessRequests.size) return;
+    const options = routes.map(({ route }) =>
+      ({ minutes: comparisonMinutes(route), transfers: Math.max(0, route.legs.length - 1) }))
+      .filter(({ minutes }) => minutes > 0);
     const request = new AbortController();
     shareRequest = request;
     $('share-generate').disabled = true;
@@ -774,7 +1013,7 @@ function startApp() {
     let copy = null;
     let fallback = '已使用模板生成，可编辑后复制。';
     try {
-      ({ copy } = await postJson('/api/share', { options }, request.signal));
+      if (options.length) ({ copy } = await postJson('/api/share', { options }, request.signal));
     } catch {
       fallback = 'AI 暂时不可用，已使用模板生成。';
     }
@@ -782,10 +1021,12 @@ function startApp() {
     shareRequest = undefined;
     $('share-generate').disabled = false;
     $('share-panel').hidden = false;
-    $('share-message').value = formatShareMessage(comparedDestination, comparedRoutes, copy);
+    $('share-message').value = formatShareMessage(comparedDestination, routes, copy);
     $('share-feedback').textContent = copy ? '已生成，可编辑后复制。' : fallback;
     $('share-message').focus();
-  });
+  }
+
+  $('share-generate').addEventListener('click', generateShareMessage);
 
   $('share-copy').addEventListener('click', async () => {
     const message = $('share-message');
@@ -795,7 +1036,7 @@ function startApp() {
     }
     try {
       await navigator.clipboard.writeText(message.value);
-      $('share-feedback').textContent = '已复制，可发给朋友。';
+      $('share-feedback').textContent = '已复制，可发给同行人。';
     } catch {
       message.focus();
       message.select();
@@ -803,16 +1044,20 @@ function startApp() {
     }
   });
 
-  $('add-point').addEventListener('click', () => {
-    const form = $('point-form');
-    form.hidden = !form.hidden;
-    $('add-point').setAttribute('aria-expanded', String(!form.hidden));
-    if (form.hidden) setPlacing(false);
-    else {
+  function setPointFormOpen(open) {
+    $('point-form').hidden = !open;
+    $('add-point').setAttribute('aria-expanded', String(open));
+    if (open) {
       queuePlaceSearch();
       $('point-query').focus();
+    } else {
+      setPlacing(false);
+      $('add-point').focus({ preventScroll: true });
     }
-  });
+  }
+
+  $('add-point').addEventListener('click', () => setPointFormOpen($('point-form').hidden));
+  $('close-point-form').addEventListener('click', () => setPointFormOpen(false));
   $('point-query').addEventListener('input', () => queuePlaceSearch());
   $('point-form').addEventListener('submit', (event) => {
     event.preventDefault();
@@ -945,7 +1190,7 @@ function startApp() {
   });
 
   function addPoint(point) {
-    points.set(point.id || point.name, point);
+    points.set(point.id || point.name, { ...point, added: true });
     $('point-query').value = '';
     setPlacing(false);
     $('point-feedback').textContent = `已添加 ${point.name}，推荐已更新。`;
@@ -1244,17 +1489,23 @@ function startApp() {
         for (const id of ids) {
           const { coords, name } = stations[id];
           branchAnchors.add(id);
-          drawPin(toPixel(coords), prefix + name + suffix, id === activeStationId ? '#006954' : selected.color,
-            5, '#223e3a', 'branch');
+          const boarding = id === activeStationId;
+          drawPin(toPixel(coords), prefix + name + suffix, boarding ? pointColors.boarding : selected.color,
+            boarding ? 7 : 5, boarding ? pointColors.boarding : '#223e3a', 'branch');
         }
       }
     }
     if (activeStationId && !branchAnchors.has(activeStationId)) {
       const station = stations[activeStationId];
-      drawPin(toPixel(station.coords), station.name, '#006954', 5);
+      drawPin(toPixel(station.coords), station.name, pointColors.boarding, 7);
     }
-    for (const point of points.values()) drawPin(toPixel(point.coords), point.name, '#b92d27', 5);
-    if (previewPoint) drawPin(toPixel(previewPoint.coords), previewPoint.name, '#ffcf4a', 7, '#8b560f');
+    for (const [id, point] of points) {
+      const position = toPixel(point.coords);
+      const role = pointRole(id, point);
+      const color = pointColors[role];
+      drawPin(position, point.name, color, 5, role === 'added' ? '#8b560f' : color);
+    }
+    if (previewPoint) drawPin(toPixel(previewPoint.coords), previewPoint.name, pointColors.preview, 7, pointColors['preview-label']);
     drawLabels();
   }
 

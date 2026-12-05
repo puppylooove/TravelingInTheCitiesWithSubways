@@ -6,6 +6,8 @@ const { CITY_INFO } = require('./cities-data.js');
 
 const TRANSIT_CITY_CODES = { shanghai: '021', beijing: '010', guangzhou: '020', hangzhou: '0571', chengdu: '028' };
 const MAX_COMPARE_STATIONS = 3;
+const ACCESS_MODES = new Set(['walking', 'bicycling', 'driving']);
+const isMetroLine = (line) => /地铁|轨道交通|磁浮/.test(line);
 
 function loadLocalConfig(file = path.join(__dirname, 'config.local.json'), env = process.env) {
   let local = {};
@@ -91,20 +93,46 @@ function makePlaceSearch(apiKey, request = fetch) {
   };
 }
 
-function normalizeTransit(transit) {
-  const duration = Number(transit.cost?.duration ?? transit.duration);
-  if (!Number.isFinite(duration) || duration <= 0 || !Array.isArray(transit.segments)) return null;
+function nonNegativeNumber(raw) {
+  const seconds = Number(raw);
+  return (typeof raw === 'number' || typeof raw === 'string' && raw.trim()) &&
+    Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+}
+
+function durationSeconds(item) {
+  return nonNegativeNumber(item.cost?.duration ?? item.duration);
+}
+
+function normalizeTransit(transit, withAccess = false) {
+  const duration = durationSeconds(transit);
+  if (!duration || !Array.isArray(transit.segments)) return null;
 
   const legs = [];
   let walking = false;
+  let initialWalk = 0;
+  let pendingWalk = 0;
+  let firstStop;
+  let lastStop;
   for (const segment of transit.segments) {
     if (Number(segment.walking?.distance) > 0 || segment.walking?.steps?.length) walking = true;
+    if (withAccess && segment.walking) {
+      const seconds = durationSeconds(segment.walking) ?? (Number(segment.walking.distance) === 0 ? 0 : null);
+      pendingWalk = pendingWalk === null || seconds === null ? null : pendingWalk + seconds;
+    }
     if (segment.taxi?.distance || segment.railway?.id) return null;
     const alternatives = segment.bus?.buslines;
     if (!Array.isArray(alternatives) || !alternatives.length) continue;
     const leg = alternatives.find((item) => [item?.name, item?.departure_stop?.name, item?.arrival_stop?.name]
       .every((value) => typeof value === 'string' && value.trim()));
     if (!leg) return null;
+    if (withAccess) {
+      if (!legs.length) {
+        firstStop = leg.departure_stop;
+        initialWalk = pendingWalk;
+      }
+      lastStop = leg.arrival_stop;
+      pendingWalk = 0;
+    }
     const name = leg.name.trim();
     const terminals = name.match(/[(（][^()（）]+?(?:--|—+|–)\s*([^()（）]+)[)）]$/);
     const loop = name.match(/[(（]\s*(内圈|外圈|内环|外环)\s*[)）]$/);
@@ -122,11 +150,20 @@ function normalizeTransit(transit) {
       alight: leg.arrival_stop.name.trim()
     });
   }
-  return legs.length || walking ? { minutes: Math.ceil(duration / 60), legs } : null;
+  if (!legs.length && !walking) return null;
+  const metroSeconds = initialWalk !== null && pendingWalk !== null ? duration - initialWalk - pendingWalk : null;
+  return {
+    minutes: Math.ceil(duration / 60), legs,
+    ...(withAccess && firstStop ? {
+      metroSeconds: metroSeconds > 0 ? metroSeconds : null,
+      boardingCoords: districtCoords(firstStop.entrance?.location) ?? districtCoords(firstStop.location),
+      alightingCoords: districtCoords(lastStop.exit?.location) ?? districtCoords(lastStop.location)
+    } : {})
+  };
 }
 
 function makeTransitSearch(apiKey, request = fetch) {
-  return async (cityCode, origin, destination) => {
+  return async (cityCode, origin, destination, stationName) => {
     const url = new URL('https://restapi.amap.com/v5/direction/transit/integrated');
     url.search = new URLSearchParams({
       key: apiKey,
@@ -153,9 +190,42 @@ function makeTransitSearch(apiKey, request = fetch) {
       }
       throw new Error('高德公交路线服务暂时不可用。');
     }
-    const routes = Array.isArray(data.route?.transits) ? data.route.transits.map(normalizeTransit).filter(Boolean) : [];
-    return routes.find(({ legs }) => legs.some(({ line }) => /地铁|轨道交通|磁浮/.test(line))) ?? routes[0] ?? null;
+    const routes = Array.isArray(data.route?.transits)
+      ? data.route.transits.map((route) => normalizeTransit(route, Boolean(stationName))).filter(Boolean) : [];
+    if (stationName) {
+      const name = (value) => value.replace(/站$/, '');
+      const matches = routes.filter(({ legs }) => legs.length && legs.every(({ line }) => isMetroLine(line)) &&
+        name(legs[0].board) === name(stationName));
+      return matches.find(({ metroSeconds }) => metroSeconds !== null) ?? matches[0] ?? null;
+    }
+    return routes.find(({ legs }) => legs.some(({ line }) => isMetroLine(line))) ?? routes[0] ?? null;
   };
+}
+
+function makeAccessSearch(apiKey, request = fetch) {
+  return async (mode, origin, destination) => {
+    if (origin.every((value, index) => value === destination[index])) return { seconds: 0, meters: 0 };
+    const url = new URL(`https://restapi.amap.com/v5/direction/${mode}`);
+    url.search = new URLSearchParams({
+      key: apiKey, origin: origin.join(','), destination: destination.join(','), show_fields: 'cost'
+    }).toString();
+    const response = await request(url, { signal: AbortSignal.timeout(6500) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const path = data.route?.paths?.[0];
+    return data.status === '1' && path ? { seconds: durationSeconds(path), meters: nonNegativeNumber(path.distance) } : null;
+  };
+}
+
+async function accessLeg(search, mode, from, to) {
+  const unavailable = { mode, from, to, seconds: null, meters: null };
+  if (!from || !to) return unavailable;
+  try {
+    const route = await search(mode, from, to);
+    return route ? { mode, from, to, ...route } : unavailable;
+  } catch {
+    return unavailable;
+  }
 }
 
 function makeShareCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
@@ -300,11 +370,12 @@ function createServer(search, options = {}) {
   const { amapKey, storyteller } = options.config ?? loadLocalConfig();
   search ??= makePlaceSearch(amapKey);
   const transit = options.transit ?? (amapKey ? makeTransitSearch(amapKey) : null);
+  const searchAccess = options.access ?? (amapKey ? makeAccessSearch(amapKey) : null);
   const writeShare = options.writeShare ?? makeShareCopy(storyteller);
   const getDistricts = options.districts ?? (amapKey ? makeDistrictLookup(amapKey) : null);
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
-    if (['/api/routes', '/api/share'].includes(url.pathname)) {
+    if (['/api/routes', '/api/share', '/api/access-legs'].includes(url.pathname)) {
       if (request.method !== 'POST') return json(response, 405, { error: '请使用 POST 请求。' });
       let body;
       try {
@@ -327,11 +398,24 @@ function createServer(search, options = {}) {
         }
       }
 
-      const { cityId, stationIds, destination } = body || {};
+      if (url.pathname === '/api/access-legs') {
+        const { mode, legs } = body || {};
+        if (!ACCESS_MODES.has(mode) || !Array.isArray(legs) || !legs.length || legs.length > MAX_COMPARE_STATIONS ||
+          legs.some((leg) => !validCoords(leg?.from) || !validCoords(leg.to))) {
+          return json(response, 400, { error: '请选择有效的接驳方式和起终点。' });
+        }
+        if (!searchAccess) return json(response, 503, { error: '接驳查询需要配置高德 Web 服务 Key。' });
+        return json(response, 200, { results: await Promise.all(legs.map(({ from, to }) => accessLeg(searchAccess, mode, from, to))) });
+      }
+
+      const { cityId, stationIds, destination, origin, firstMode = 'walking', lastMode = 'walking' } = body || {};
       if (!Object.hasOwn(CITY_INFO, cityId) || !validCoords(destination) ||
         !Array.isArray(stationIds) || stationIds.length < 1 || stationIds.length > MAX_COMPARE_STATIONS ||
         stationIds.some((id) => typeof id !== 'string') || new Set(stationIds).size !== stationIds.length) {
         return json(response, 400, { error: '请选择城市、目的地和 1–3 个不同的出发站。' });
+      }
+      if (origin !== undefined && (!validCoords(origin) || !ACCESS_MODES.has(firstMode) || !ACCESS_MODES.has(lastMode))) {
+        return json(response, 400, { error: '请选择有效的住宿出发点和接驳方式。' });
       }
       if (!transit) return json(response, 503, { error: '服务端尚未配置路线查询所需的高德 Web 服务 Key。' });
       let stations;
@@ -346,8 +430,16 @@ function createServer(search, options = {}) {
       }
       const results = await Promise.all(stationIds.map(async (stationId) => {
         try {
-          const route = await transit(TRANSIT_CITY_CODES[cityId], stations[stationId].coords, destination);
-          return { stationId, route };
+          const station = stations[stationId];
+          const route = await transit(TRANSIT_CITY_CODES[cityId], station.coords, destination, origin ? station.name : undefined);
+          if (!origin) return { stationId, route };
+          if (!route) return { stationId, route: null, error: '未查到从这个站上车的地铁路线，请试试其他站。' };
+          const { boardingCoords, alightingCoords, metroSeconds, legs } = route;
+          const [first, last] = await Promise.all([
+            accessLeg(searchAccess, firstMode, origin, boardingCoords),
+            accessLeg(searchAccess, lastMode, alightingCoords, destination)
+          ]);
+          return { stationId, route: { legs, metroSeconds, access: { first, last } } };
         } catch (error) {
           const known = ['高德查路线超时，请重试。', '高德 Web 服务 Key 无效或缺少公交路线权限。'];
           return { stationId, route: null, error: known.includes(error.message) ? error.message : '该站暂时查不到路线。' };
@@ -397,7 +489,7 @@ function createServer(search, options = {}) {
   });
 }
 
-module.exports = { createServer, loadLocalConfig, makePlaceSearch, makeTransitSearch, makeShareCopy, makeDistrictLookup };
+module.exports = { createServer, loadLocalConfig, makePlaceSearch, makeTransitSearch, makeAccessSearch, makeShareCopy, makeDistrictLookup };
 if (require.main === module) {
   const port = Number(process.env.PORT || '8717');
   const host = process.env.RENDER === 'true' ? '0.0.0.0' : '127.0.0.1';

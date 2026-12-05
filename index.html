@@ -47,7 +47,7 @@
       </div>
       <div class="place-grid" id="place-list"></div>
       <div class="page-action">
-        <p id="selection-count" role="status"></p><button class="primary" id="show-results" type="button" disabled>查看推荐线路</button>
+        <p id="selection-count" role="status">自己添加景点</p><button class="primary" id="show-results" type="button">查看地铁图</button>
       </div>
     </section>
     <section id="results-page" class="layout" hidden>
@@ -62,7 +62,10 @@
       </div>
       <div class="map-workspace">
         <form id="point-form" hidden>
-          <label for="point-query">酒店、景点或地址</label>
+          <div class="point-form-heading">
+            <label for="point-query">酒店、景点或地址</label>
+            <button id="close-point-form" class="point-form-close" type="button" aria-label="关闭新增点位搜索">×</button>
+          </div>
           <div class="city-input"><input id="point-query" maxlength="80" autocomplete="off" placeholder="输入酒店全名、分店名或地址">
             <button class="secondary" id="point-submit" type="submit">搜索</button>
           </div>
@@ -75,10 +78,10 @@
           <div id="station-tooltip" class="station-tooltip" role="tooltip" hidden></div>
           <div id="map-title" class="map-label">上海地铁全线网</div>
           <div class="map-layers" aria-label="地图图层">
-            <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部线路</button>
+            <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部地铁</button>
             <button id="district-toggle" class="secondary" type="button" aria-pressed="false">显示行政区</button>
           </div>
-          <div class="map-keys"><span><i class="red"></i>已选地点</span><span id="preview-key" hidden><i class="yellow"></i>预览地点</span><span><i class="dark"></i>推荐线路</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
+          <div class="map-keys"><span><i data-point-role="origin"></i>出发地点</span><span><i data-point-role="boarding"></i>当前上车站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span id="preview-key" hidden><i data-point-role="preview"></i>预览地点</span><span><i class="dark"></i>推荐线路</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
           <div class="map-controls" aria-label="地图缩放">
             <button type="button" data-zoom="in" aria-label="放大地图">+</button>
             <button type="button" data-zoom="out" aria-label="缩小地图">−</button>
@@ -90,11 +93,11 @@
       <div class="rec-heading">
         <div>
           <h2 id="recommendation-title">推荐线路</h2>
-          <p>按乘坐站数和换乘次数估算，未计入步行和候车。</p>
+          <p id="recommendation-note">按乘坐站数和换乘次数估算，未计入步行和候车。</p>
         </div>
         <div class="recommendation-options">
-          <label for="recommendation-scope">推荐范围</label>
-          <select id="recommendation-scope"><option value="">全部地点</option></select>
+          <label for="recommendation-scope">出发地点</label>
+          <select id="recommendation-scope"><option value="">未选出发地点</option></select>
         </div>
       </div>
       <div id="recommendations" class="recommendations"></div>
@@ -105,18 +108,27 @@
       <div id="station-panel" class="station-panel" hidden></div>
       <section id="compare-panel" class="station-panel compare-panel" aria-labelledby="compare-title" hidden>
         <h2 id="compare-title">对比出行路线</h2>
-        <div id="compare-stations" class="chip-list" aria-label="待对比的出发站"></div>
         <form id="compare-form" class="compare-form">
-          <label for="compare-destination">共同目的地</label>
-          <select id="compare-destination" required></select>
+          <label>出发点 <select id="compare-origin" required><option value="" disabled hidden>请选择出发点</option></select></label>
+          <div class="compare-boarding" role="group" aria-labelledby="compare-boarding-title" aria-describedby="compare-boarding-hint">
+            <strong id="compare-boarding-title">候选上车站</strong>
+            <div id="compare-stations" class="chip-list"></div>
+            <p id="compare-boarding-hint" class="station-notes">每个站单独算一条路线。</p>
+          </div>
+          <label>共同目的地 <select id="compare-destination" required></select></label>
+          <fieldset id="compare-access" class="compare-access" hidden>
+            <legend>接驳方式</legend>
+            <label>到上车站 <select id="compare-first-mode"><option value="walking">步行</option><option value="bicycling">骑行</option><option value="driving">驾车</option></select></label>
+            <label>下车后 <select id="compare-last-mode"><option value="walking">步行</option><option value="bicycling">骑行</option><option value="driving">驾车</option></select></label>
+          </fieldset>
           <button class="primary" id="compare-run" type="submit">查询路线</button>
         </form>
-        <p class="station-notes">以选中的车站为起点，耗时为高德估算。</p>
+        <p class="station-notes">出行耗时由高德估算。</p>
         <p id="compare-feedback" class="feedback" role="status"></p>
         <div id="compare-results" class="compare-results"></div>
         <button id="share-generate" class="secondary" type="button" hidden>生成分享文案</button>
         <div id="share-panel" class="share-panel" hidden>
-          <label for="share-message">发给朋友的话</label>
+          <label for="share-message">发给同行人</label>
           <textarea id="share-message" rows="6"></textarea>
           <button class="primary" id="share-copy" type="button">复制文案</button>
         </div>
