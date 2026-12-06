@@ -1,4 +1,5 @@
 const TRANSFER_WEIGHT = 4;
+const LODGING_ROUTE_CACHE_TTL = 5 * 60 * 1000;
 const MAX_PLACE_SEARCH_ATTEMPTS = 5;
 const PLACE_SEARCH_RETRY_DELAY = 200;
 
@@ -560,30 +561,32 @@ function startApp() {
   const $ = (id) => document.getElementById(id);
 
   // ---- 数据埋点（TelemetryDeck）----
-  const TD_APP_ID = '48F83509-FD59-4A48-BA25-E4BFA8A30571';       // 注册后替换
+  const TD_APP_ID = '48F83509-FD59-4A48-BA25-E4BFA8A30571';
   const TD_NAMESPACE = 'com.puppylooove'; // dashboard 里找，没有就留空字符串
   const TD_ENDPOINT = TD_NAMESPACE
     ? `https://nom.telemetrydeck.com/v2/namespace/${TD_NAMESPACE}/`
     : 'https://nom.telemetrydeck.com/v2/';
-  // clientUser：匿名用户标识，本地存一个随机 UUID，每个用户终身不变
-  let tdClientUser = localStorage.getItem('td_client_user');
-  if (!tdClientUser) {
-    tdClientUser = crypto.randomUUID();
-    localStorage.setItem('td_client_user', tdClientUser);
-  }
+  const isTelemetryTest = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  let tdClientUser = globalThis.crypto?.randomUUID?.();
+  try {
+    tdClientUser = localStorage.getItem('td_client_user') || tdClientUser;
+    if (tdClientUser) localStorage.setItem('td_client_user', tdClientUser);
+  } catch { /* Storage restrictions should not block the app. */ }
   function track(type, payload = {}) {
-    if (!TD_APP_ID || TD_APP_ID === '48F83509-FD59-4A48-BA25-E4BFA8A30571') return;  // 没配置就静默跳过
+    if (!TD_APP_ID || !tdClientUser || location.protocol === 'file:') return;
     const body = JSON.stringify([{
       appID: TD_APP_ID,
       clientUser: tdClientUser,
       type,
       payload,
+      isTestMode: isTelemetryTest,
       receivedAt: new Date().toISOString()
     }]);
     fetch(TD_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body
+      body,
+      keepalive: true
     }).catch(() => {});  // 失败静默，不能影响主流程
   }
 
@@ -603,6 +606,7 @@ function startApp() {
   const view = { zoom: 1, x: 0, y: 0 };
   const checkboxes = new Map();
   const tripTrack = $('lodging-trips');
+  const lodgingRouteCache = new Map();
   let cityId;
   let city;
   let stations;
@@ -722,7 +726,6 @@ function startApp() {
     bounds = nextBounds;
     points.clear();
     previewPoint = null;
-    $('preview-key').hidden = true;
     districtsVisible = false;
     districts = [];
     updateDistrictToggle();
@@ -762,10 +765,9 @@ function startApp() {
       updatePlaces();
     }
     if (index === 2) {
-      $('map-workspace').prepend($('point-form'));
+      $('map-sidebar').prepend($('point-form'));
       updateResults();
     }
-    $('map-station-hint').hidden = index !== 2;
     if (index !== 0) {
       $('point-query').placeholder = index === 1 ? '搜索想去的地方' : '输入地点名称或地址';
       queuePlaceSearch();
@@ -1258,7 +1260,7 @@ function startApp() {
     $('hotel-quotes-form').hidden = !recommendation.length;
     $('recommendations').replaceChildren();
     for (const { line, stationId } of recommendation) {
-      const card = button(undefined, 'recommendation', () => openLine(line.id, stationId, true));
+      const card = button(undefined, 'recommendation', () => openLine(line.id, stationId));
       card.style.setProperty('--line-color', line.color);
       card.setAttribute('aria-pressed', String(activeStationId === stationId));
       card.append(element('strong', line.id), element('span', stationLabel(stations[stationId].name)));
@@ -1272,6 +1274,14 @@ function startApp() {
       $('recommendations').append(card);
     }
   }
+
+  const viewedRecommendationCities = new Set();
+  const recommendationObserver = new IntersectionObserver(([entry]) => {
+    if (!entry.isIntersecting || pages[2].hidden || !recommendation.length || viewedRecommendationCities.has(cityId)) return;
+    viewedRecommendationCities.add(cityId);
+    track('Lodging.recommendationsViewed', { cityId, stationCount: recommendation.length, destinationCount: points.size });
+  });
+  recommendationObserver.observe($('recommendations'));
 
   function resetHotelQuotes() {
     hotelQuoteRequest?.abort();
@@ -1423,8 +1433,9 @@ function startApp() {
     hotelQuoteRequest = request;
     $('hotel-quotes-submit').disabled = true;
     $('hotel-quotes-status').textContent = '正在查询飞猪报价…';
+    const stationIds = recommendation.map(({ stationId }) => stationId);
+    const metrics = { cityId, tier: Number(tier.value), stationCount: stationIds.length };
     try {
-      const stationIds = recommendation.map(({ stationId }) => stationId);
       const { quotes, radiusMeters, sampleLimit } = await postJson('/api/hotel-quotes', {
         city: cityId, stationIds, checkIn, checkOut, tier: Number(tier.value)
       }, request.signal);
@@ -1437,8 +1448,13 @@ function startApp() {
       };
       $('hotel-quotes-status').textContent = `飞猪返回的站点直线 ${radiusMeters} 米内同档酒店报价，取最近 ${sampleLimit} 家。选中站点可打开飞猪查看。`;
       renderRecommendations();
+      const quotedStationCount = quotes.filter((quote) => !quote.unavailable && quote.sampleCount > 0).length;
+      const unavailableStationCount = quotes.filter((quote) => quote.unavailable).length;
+      track('HotelQuote.compareResult', { ...metrics, quotedStationCount, unavailableStationCount, success: quotedStationCount > 0 });
     } catch (error) {
-      if (hotelQuoteRequest === request) $('hotel-quotes-status').textContent = error.message;
+      if (hotelQuoteRequest !== request) return;
+      $('hotel-quotes-status').textContent = error.message;
+      track('HotelQuote.compareResult', { ...metrics, quotedStationCount: 0, unavailableStationCount: stationIds.length, success: false });
     } finally {
       if (hotelQuoteRequest === request) {
         hotelQuoteRequest = undefined;
@@ -1460,7 +1476,7 @@ function startApp() {
     mapJourney = { stationId, segments, walks };
   }
 
-  function openLine(id, stationId = '', reveal = false) {
+  function openLine(id, stationId = '') {
     if (activeStationId !== stationId) resetStationQuote();
     if (activeLine !== id) {
       activeLineLayout = groupLineSections(lineById.get(id));
@@ -1472,10 +1488,6 @@ function startApp() {
     renderStations();
     renderLodgingTrips();
     drawMap(map);
-    if (reveal && stationId) {
-      $('lodging-title').focus({ preventScroll: true });
-      $('lodging-panel').scrollIntoView({ block: 'nearest' });
-    }
   }
 
   function renderStations() {
@@ -1552,13 +1564,24 @@ function startApp() {
     lodgingTrips = undefined;
   }
 
+  $('view-lodging-trips').addEventListener('click', () => {
+    $('lodging-routes-title').focus({ preventScroll: true });
+    $('lodging-panel').scrollIntoView({ block: 'start' });
+  });
+
   function renderLodgingTrips() {
     cancelLodgingTrips();
     tripTrack.replaceChildren();
     const station = stations[activeStationId];
+    $('lodging-current').hidden = !station;
     $('lodging-panel').hidden = !station;
     if (!station) return;
-    $('lodging-title').textContent = `住在${stationLabel(station.name)}附近`;
+    const name = stationLabel(station.name);
+    if ($('lodging-station-name').textContent !== name) {
+      $('lodging-station-name').textContent = name;
+      $('lodging-route-station-name').textContent = name;
+      $('lodging-copy-status').textContent = '';
+    }
     $('lodging-ctrip').href = getCtripStay(ctrip, city.name, activeStationId, station.name).url;
     updateFliggyLink();
     if (!points.size) {
@@ -1602,36 +1625,56 @@ function startApp() {
     const status = element('p', '正在查询出行路线…', 'station-notes');
     status.setAttribute('role', 'status');
     card.body.replaceChildren(status);
+    const showRetry = () => {
+      card.body.append(button('重试', 'secondary', (event) => {
+        event.currentTarget.disabled = true;
+        card.requested = false;
+        loadVisibleLodgingTrip(current);
+      }));
+    };
     try {
-      const { results: [result] } = await postJson('/api/routes', {
+      const request = {
         cityId,
         stationIds: [current.stationId],
         destination: card.point.coords,
         destinationStationId: card.point.stationId,
         stationTrip: true,
         lastMode
-      }, current.request.signal);
-      if (lodgingTrips !== current) return;
-      if (!result.route) throw new Error(result.error || '暂时查不到这条路线。');
-      const { legs, metroSeconds, walking: lastLeg } = result.route;
+      };
+      const cacheKey = JSON.stringify(request);
+      const cached = lodgingRouteCache.get(cacheKey);
+      let route = cached?.expiresAt > Date.now() ? cached.route : null;
+      if (!route) {
+        lodgingRouteCache.delete(cacheKey);
+        const { results: [result] } = await postJson('/api/routes', request, current.request.signal);
+        if (lodgingTrips !== current || current.request.signal.aborted) return;
+        if (!result.route) throw new Error(result.error || '暂时查不到这条路线。');
+        route = result.route;
+        if (Number.isFinite(route.metroSeconds) && Number.isFinite(route.walking.seconds) &&
+          (!route.directFallback || Number.isFinite(route.walking.meters))) {
+          lodgingRouteCache.set(cacheKey, { route, expiresAt: Date.now() + LODGING_ROUTE_CACHE_TTL });
+        }
+      }
+      const { legs, metroSeconds, walking: lastLeg } = route;
       const seconds = Number.isFinite(metroSeconds) && Number.isFinite(lastLeg.seconds)
         ? metroSeconds + lastLeg.seconds : null;
       const modeName = ACCESS_MODE_NAMES[lastLeg.mode] || '步行';
       const modeLabel = legs.length ? `下车后${modeName}` : `从本站${modeName}`;
       card.body.replaceChildren(element('p', seconds === null ? '总耗时待确认' : `总耗时 ${formatDuration(seconds)}`));
+      if (route.directFallback) {
+        card.body.append(element('p', '未查到地铁方案，以下为直达路线。', 'station-notes'));
+      }
       if (legs.length) {
         const transfers = legs.length === 1 ? '地铁直达' : `地铁换乘 ${legs.length - 1} 次`;
         card.body.append(element('p', transfers, 'station-notes'));
-        renderRouteSteps(card.body, routeSteps(result.route));
+        renderRouteSteps(card.body, routeSteps(route));
       }
       card.body.append(element('p', `${modeLabel} · ${formatDistance(lastLeg.meters)} · ${formatDuration(lastLeg.seconds)}`, 'lodging-walk'));
+      if (seconds === null || (route.directFallback && !Number.isFinite(lastLeg.meters))) showRetry();
     } catch (error) {
       if (lodgingTrips !== current) return;
       status.textContent = error.message || '暂时查不到这条路线。';
-      card.body.append(button('重试', 'secondary', () => {
-        card.requested = false;
-        loadVisibleLodgingTrip(current);
-      }));
+      showRetry();
     } finally {
       current.loading = false;
       loadVisibleLodgingTrip(current);
@@ -1647,14 +1690,12 @@ function startApp() {
   async function copyLodgingStation(event) {
     const stationId = activeStationId;
     const copyCity = cityId;
-    const platform = event.currentTarget.id === 'lodging-ctrip' ? '携程' : '飞猪';
+    const platform = event.currentTarget.id === 'lodging-ctrip' ? 'ctrip' : 'fliggy';
+    track('Lodging.outbound', { cityId, stationId, platform });
     const query = stationLabel(stations[stationId].name);
-    let message;
+    let message = '';
     try {
       await navigator.clipboard.writeText(query);
-      message = platform === '飞猪'
-        ? `已复制 ${query}。飞猪链接已带上站名，可在需要时粘贴搜索。`
-        : `已复制 ${query}，在携程的关键词框粘贴搜索。`;
     } catch {
       message = `复制失败，请手动复制：${query}`;
     }
@@ -1722,9 +1763,8 @@ function startApp() {
       if (error) {
         $('point-feedback').textContent = error.message || '实时搜索暂时不可用，请重试。';
       } else {
-        $('point-feedback').textContent = body.places.length
-          ? '选择地点时请核对分店地址。'
-          : '没有找到匹配地点，可尝试搜索街道或附近地标。';
+        $('point-feedback').textContent = body.places.length || local.length
+          ? '' : '没有找到匹配地点，可尝试搜索街道或附近地标。';
         renderMatches(body.places.map((place) => ({
           ...place, id: `poi:${place.id}`, description: '地图未提供详细地址'
         })), local);
@@ -1737,10 +1777,9 @@ function startApp() {
     const matches = $('point-matches');
     setPointPreview(null);
     matches.replaceChildren();
-    for (const [label, results] of [['地点搜索结果', remote], ['已收录的景点和车站', local]]) {
+    for (const results of [remote, local]) {
       if (!results.length) continue;
       const group = element('div', undefined, 'match-group');
-      group.append(element('p', label, 'station-notes'));
       for (const place of results) {
         const pointId = place.id || place.name;
         const match = button(undefined, 'place-match', () => {
@@ -1767,7 +1806,6 @@ function startApp() {
   function setPointPreview(point) {
     if (previewPoint === point) return;
     previewPoint = point;
-    $('preview-key').hidden = !point;
     drawMap(map);
   }
 

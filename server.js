@@ -11,6 +11,9 @@ const TRANSIT_CITY_CODES = { shanghai: '021', beijing: '010', guangzhou: '020', 
 const MAX_COMPARE_STATIONS = 3;
 const MAX_HOTEL_QUOTE_ATTEMPTS = 5;
 const HOTEL_QUOTE_RETRY_DELAY = 200;
+const MAX_STATION_TRIP_RETRIES = 5;
+const STATION_TRIP_RETRY_DELAY = 200;
+const TRANSIT_KEY_ERROR = '高德 Web 服务 Key 无效或缺少公交路线权限。';
 const ACCESS_MODES = new Set(['walking', 'bicycling', 'driving']);
 const isMetroLine = (line) => /地铁|轨道交通|磁浮/.test(line);
 
@@ -168,8 +171,26 @@ function normalizeTransit(transit, withAccess = false) {
   };
 }
 
+async function queryAmap(request, url, signal, diagnostics) {
+  const timeout = AbortSignal.timeout(6500);
+  try {
+    const response = await request(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    if (diagnostics) diagnostics.httpStatus = response.status;
+    const data = await response.json().catch((error) => {
+      if (response.ok) throw error;
+      return null;
+    });
+    if (diagnostics && /^\d{5}$/.test(String(data?.infocode))) diagnostics.infocode = String(data.infocode);
+    return { response, data };
+  } catch (error) {
+    if (diagnostics) diagnostics.reason = error.name === 'TimeoutError' ? 'timeout'
+      : error.name === 'SyntaxError' ? 'invalid_response' : 'request_error';
+    throw error;
+  }
+}
+
 function makeTransitSearch(apiKey, request = fetch) {
-  return async (cityCode, origin, destination, stationName, daytime = false) => {
+  return async (cityCode, origin, destination, stationName, daytime = false, signal, diagnostics) => {
     const url = new URL('https://restapi.amap.com/v5/direction/transit/integrated');
     url.search = new URLSearchParams({
       key: apiKey,
@@ -187,57 +208,147 @@ function makeTransitSearch(apiKey, request = fetch) {
       url.searchParams.set('time', '10-00');
       url.searchParams.set('nightflag', '0');
     }
-    let response;
+    let upstream;
     try {
-      response = await request(url, { signal: AbortSignal.timeout(6500) });
+      upstream = await queryAmap(request, url, signal, diagnostics);
     } catch (error) {
       if (error.name === 'TimeoutError') throw new Error('高德查路线超时，请重试。');
       throw error;
     }
-    if (!response.ok) throw new Error('高德公交路线服务暂时不可用。');
-    const data = await response.json();
-    if (data.status !== '1') {
-      if (['10001', '10002', '10005', '10009'].includes(data.infocode)) {
-        throw new Error('高德 Web 服务 Key 无效或缺少公交路线权限。');
+    const { response, data } = upstream;
+    const candidates = Array.isArray(data?.route?.transits) ? data.route.transits : [];
+    if (diagnostics) diagnostics.candidateCount = candidates.length;
+    if (!response.ok || data?.status !== '1') {
+      if (diagnostics) diagnostics.reason = 'upstream_error';
+      if (response.ok && ['10001', '10002', '10005', '10009'].includes(data?.infocode)) {
+        throw new Error(TRANSIT_KEY_ERROR);
       }
       throw new Error('高德公交路线服务暂时不可用。');
     }
-    const routes = Array.isArray(data.route?.transits)
-      ? data.route.transits.map((route) => normalizeTransit(route, Boolean(stationName))).filter(Boolean) : [];
+    const routes = candidates.map((route) => normalizeTransit(route, Boolean(stationName))).filter(Boolean);
     if (stationName) {
       const name = (value) => value.replace(/站$/, '');
       const matches = routes.filter(({ legs }) => legs.length && legs.every(({ line }) => isMetroLine(line)) &&
         name(legs[0].board) === name(stationName));
-      return matches.find(({ metroSeconds }) => metroSeconds !== null) ?? matches[0] ?? null;
+      const match = matches.find(({ metroSeconds }) => Number.isFinite(metroSeconds)) ?? matches[0] ?? null;
+      if (diagnostics && !Number.isFinite(match?.metroSeconds)) {
+        diagnostics.reason = match ? 'missing_duration' : candidates.length ? 'no_matching_metro' : 'no_candidates';
+      }
+      return match;
     }
     return routes.find(({ legs }) => legs.some(({ line }) => isMetroLine(line))) ?? routes[0] ?? null;
   };
 }
 
 function makeAccessSearch(apiKey, request = fetch) {
-  return async (mode, origin, destination) => {
+  return async (mode, origin, destination, signal, diagnostics) => {
     if (origin.every((value, index) => value === destination[index])) return { seconds: 0, meters: 0 };
     const url = new URL(`https://restapi.amap.com/v5/direction/${mode}`);
     url.search = new URLSearchParams({
       key: apiKey, origin: origin.join(','), destination: destination.join(','), show_fields: 'cost'
     }).toString();
-    const response = await request(url, { signal: AbortSignal.timeout(6500) });
-    if (!response.ok) return null;
-    const data = await response.json();
-    const path = data.route?.paths?.[0];
-    return data.status === '1' && path ? { seconds: durationSeconds(path), meters: nonNegativeNumber(path.distance) } : null;
+    const { response, data } = await queryAmap(request, url, signal, diagnostics);
+    const paths = Array.isArray(data?.route?.paths) ? data.route.paths : [];
+    if (diagnostics) diagnostics.candidateCount = paths.length;
+    if (!response.ok || data?.status !== '1' || !paths[0]) {
+      if (diagnostics) diagnostics.reason = response.ok && data?.status === '1' ? 'no_candidates' : 'upstream_error';
+      return null;
+    }
+    return { seconds: durationSeconds(paths[0]), meters: nonNegativeNumber(paths[0].distance) };
   };
 }
 
-async function accessLeg(search, mode, from, to) {
+async function accessLeg(search, mode, from, to, signal) {
   const unavailable = { mode, from, to, seconds: null, meters: null };
-  if (!from || !to) return unavailable;
+  if (!search || !from || !to) return unavailable;
   try {
-    const route = await search(mode, from, to);
+    const route = await search(mode, from, to, signal);
     return route ? { mode, from, to, ...route } : unavailable;
   } catch {
+    signal?.throwIfAborted();
     return unavailable;
   }
+}
+
+async function retryStationTripPart(load, complete, signal, diagnostics) {
+  let best = null;
+  let lastError;
+  for (let attempt = 0; attempt <= MAX_STATION_TRIP_RETRIES; attempt++) {
+    if (attempt) await delay(STATION_TRIP_RETRY_DELAY, undefined, { signal });
+    signal.throwIfAborted();
+    diagnostics.retryCount = attempt;
+    diagnostics.last = {};
+    try {
+      best = await load(diagnostics.last) ?? best;
+      lastError = undefined;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.message === TRANSIT_KEY_ERROR) throw error;
+      lastError = error;
+    }
+    if (complete(best)) break;
+  }
+  if (!best && lastError) throw lastError;
+  return best;
+}
+
+async function findStationTrip({ cityId, stationId, station, destination, destinationStationId,
+  destinationStation, lastMode, signal, transit, searchAccess }) {
+  const failures = [];
+  const record = (segment, diagnostics, reason) => {
+    const { retryCount = 0, last = {} } = diagnostics;
+    failures.push({ cityId, stationId, stationName: station.name, destinationStationId,
+      destinationStationName: destinationStation.name, mode: lastMode, segment, retryCount,
+      httpStatus: last.httpStatus ?? null, infocode: last.infocode ?? null,
+      candidateCount: last.candidateCount ?? null, reason: last.reason ?? reason });
+  };
+
+  let metro;
+  if (stationId === destinationStationId) {
+    metro = { legs: [], metroSeconds: 0, alightingCoords: station.coords };
+  } else {
+    const diagnostics = {};
+    try {
+      metro = await retryStationTripPart(
+        (detail) => transit(TRANSIT_CITY_CODES[cityId], station.coords, destination, station.name, true, signal, detail),
+        (result) => Number.isFinite(result?.metroSeconds), signal, diagnostics);
+    } catch {
+      signal.throwIfAborted();
+      diagnostics.last.reason ??= 'request_error';
+    }
+    if (!Number.isFinite(metro?.metroSeconds)) record('metro', diagnostics, metro ? 'missing_duration' : 'no_route');
+  }
+
+  const from = metro ? metro.alightingCoords : station.coords;
+  const walking = { mode: lastMode, from, to: destination, seconds: null, meters: null };
+  const diagnostics = {};
+  if (searchAccess && from) {
+    try {
+      await retryStationTripPart(async (detail) => {
+        const leg = await searchAccess(lastMode, from, destination, signal, detail);
+        walking.seconds = leg?.seconds ?? walking.seconds;
+        walking.meters = leg?.meters ?? walking.meters;
+        return walking;
+      }, (result) => Number.isFinite(result?.seconds) && (Boolean(metro) || Number.isFinite(result?.meters)), signal, diagnostics);
+    } catch {
+      signal.throwIfAborted();
+      diagnostics.last.reason ??= 'request_error';
+    }
+  }
+  if (!Number.isFinite(walking.seconds) || !Number.isFinite(walking.meters)) {
+    record(metro?.legs.length ? 'last_leg' : 'direct', diagnostics,
+      !searchAccess ? 'missing_provider' : !from ? 'missing_alighting_coords'
+        : Number.isFinite(walking.seconds) ? 'missing_distance' : 'missing_duration');
+  }
+  signal.throwIfAborted();
+  const routeAvailable = Boolean(metro) || Number.isFinite(walking.seconds) || Number.isFinite(walking.meters);
+  const directFallback = !metro && routeAvailable;
+  for (const failure of failures) console.warn('[route]', JSON.stringify({ ...failure, routeAvailable, directFallback }));
+  if (!routeAvailable) {
+    return { stationId, route: null, error: '暂时查不到地铁或所选方式的直达路线，请重试或切换出行方式。' };
+  }
+  return { stationId, route: { legs: metro?.legs ?? [], metroSeconds: metro ? metro.metroSeconds : 0, walking,
+    ...(directFallback && { directFallback }) } };
 }
 
 function makeShareCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
@@ -286,14 +397,21 @@ function summaryTextIsClean(text) {
     !/[零一二三四五六七八九十百千万亿两]\s*(家|晚|分钟|元|块|号|月|日|点|公里|米)/.test(text);
 }
 
+function logSummaryFailure(reason, details = {}) {
+  console.warn('[summary]', JSON.stringify({ reason, ...details }));
+  return null;
+}
+
 function makeSummaryCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
   return async (facts) => {
+    const started = Date.now();
+    const fail = (reason, details) => logSummaryFailure(reason, { ...details, elapsedMs: Date.now() - started });
+    if (!apiKey || !baseUrl || !model) return fail('missing_config');
+    const base = URL.canParse(baseUrl) ? new URL(baseUrl) : null;
+    if (!base || base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
+      return fail('invalid_base_url');
+    }
     try {
-      if (!apiKey || !baseUrl || !model) return null;
-      const base = new URL(baseUrl);
-      if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
-        throw new Error('SILICONFLOW_BASE_URL 无效。');
-      }
       base.pathname = `${base.pathname.replace(/\/+$/, '')}/chat/completions`;
       const available = facts.stations.filter((station) => station.ok);
       const lowestPrice = Math.min(...available.map((station) => station.mean));
@@ -327,12 +445,11 @@ function makeSummaryCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
           ]
         })
       });
-      if (!response.ok) {
-        console.warn('[summary] AI 上游请求失败', { status: response.status });
-        return null;
-      }
+      if (!response.ok) return fail('upstream_http_error', { httpStatus: response.status });
       const data = await response.json();
-      const copy = JSON.parse(data.choices?.[0]?.message?.content || 'null');
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) return fail('missing_content');
+      const copy = JSON.parse(content);
       const id = copy?.stationId;
       const station = Number.isInteger(id) || (typeof id === 'string' && /^\d+$/.test(id))
         ? available[Number(id) - 1] : undefined;
@@ -340,14 +457,14 @@ function makeSummaryCopy({ apiKey, baseUrl, model } = {}, request = fetch) {
       const advice = station?.ok && summaryTextIsClean(copy?.advice)
         ? `可以先看看${station.name}。${copy.advice.trim()}` : '';
       if (!intro && !advice) {
-        console.warn('[summary] AI 开头和选站建议均无法使用');
-        return null;
+        return fail('unusable_content', {
+          introValid: Boolean(intro), stationValid: Boolean(station?.ok), adviceValid: summaryTextIsClean(copy?.advice)
+        });
       }
       const text = buildSummaryTemplate(facts, { intro, advice });
-      return text.length <= SUMMARY_MAX_TEXT ? text : null;
+      return text.length <= SUMMARY_MAX_TEXT ? text : fail('summary_too_long', { length: text.length });
     } catch (error) {
-      console.warn('[summary] AI 调用异常', error?.name);
-      return null;
+      return fail(error.name === 'TimeoutError' ? 'timeout' : error.name === 'SyntaxError' ? 'invalid_json' : 'request_error');
     }
   };
 }
@@ -433,21 +550,29 @@ function districtPaths(polyline) {
 
 function makeDistrictLookup(apiKey, request = fetch, intervalMs = 360) {
   let nextRequestAt = 0;
-  async function lookup(code, subdistrict, extensions) {
+  async function lookup(code, subdistrict, extensions, diagnostics) {
     const time = Math.max(nextRequestAt, Date.now());
     nextRequestAt = time + intervalMs;
     if (time > Date.now()) await new Promise((resolve) => setTimeout(resolve, time - Date.now()));
     const url = new URL('https://restapi.amap.com/v3/config/district');
     url.search = new URLSearchParams({ key: apiKey, keywords: code, subdistrict, extensions }).toString();
-    const response = await request(url, { signal: AbortSignal.timeout(6500) });
-    if (!response.ok) throw new Error('行政区查询失败');
-    const data = await response.json();
-    if (data.status !== '1' || !Array.isArray(data.districts)) throw new Error('行政区查询失败');
+    const { response, data } = await queryAmap(request, url, undefined, diagnostics);
+    if (!response.ok || data?.status !== '1' || !Array.isArray(data.districts)) {
+      diagnostics.reason = 'upstream_error';
+      throw new Error('行政区查询失败');
+    }
     return data.districts;
   }
 
-  return async (region) => {
-    const [city] = await lookup(region, '2', 'base');
+  return async (region, cityId = region) => {
+    const catalog = { segment: 'catalog', districtCode: null, infocode: null };
+    let city;
+    try {
+      [city] = await lookup(region, '2', 'base', catalog);
+    } catch (error) {
+      console.warn('[district]', JSON.stringify({ city: cityId, failures: [catalog] }));
+      throw error;
+    }
     const pending = Array.isArray(city?.districts) ? [...city.districts] : [];
     const codes = new Set();
     while (pending.length) {
@@ -455,27 +580,32 @@ function makeDistrictLookup(apiKey, request = fetch, intervalMs = 360) {
       if (district.level === 'district' && /^\d{6}$/.test(district.adcode)) codes.add(district.adcode);
       else if (Array.isArray(district.districts)) pending.push(...district.districts);
     }
-    if (!codes.size) throw new Error('未返回区划目录');
+    if (!codes.size) {
+      console.warn('[district]', JSON.stringify({ city: cityId, failures: [{ ...catalog, reason: 'empty_catalog' }] }));
+      throw new Error('未返回区划目录');
+    }
 
     const districts = [];
-    let missing = 0;
+    const failures = [];
     for (const code of codes) {
+      const diagnostics = { segment: 'boundary', districtCode: code, infocode: null };
       try {
-        const boundaries = await lookup(code, '0', 'all');
+        const boundaries = await lookup(code, '0', 'all', diagnostics);
         const area = boundaries.find((item) => item.adcode === code);
         const paths = districtPaths(area?.polyline);
         const center = districtCoords(area?.center);
         if (!paths.length || typeof area?.name !== 'string' || !area.name.trim()) {
-          missing++;
+          failures.push({ ...diagnostics, reason: 'missing_boundary' });
           continue;
         }
         districts.push({ name: area.name, center, paths });
       } catch {
-        missing++;
+        failures.push(diagnostics);
       }
     }
+    if (failures.length) console.warn('[district]', JSON.stringify({ city: cityId, failures }));
     if (!districts.length) throw new Error('未返回行政区边界');
-    return { districts, missing };
+    return { districts, missing: failures.length };
   };
 }
 
@@ -517,24 +647,30 @@ async function hotelQuotesResponse(request, response, getQuotes) {
   if (!validDate(checkIn) || !validDate(checkOut) || checkIn < today || checkOut <= checkIn) {
     return json(response, 400, { error: '请选择有效的入住和退房日期。' });
   }
-  if (!getQuotes) return json(response, 503, { error: '实时住宿查价暂未开通，可前往飞猪查看。' });
-
+  if (!getQuotes) {
+    console.warn('[hotel-quotes]', JSON.stringify({ city, tier, stationCount: stationIds.length, reason: 'missing_config' }));
+    return json(response, 503, { error: '实时住宿查价暂未开通，可前往飞猪查看。' });
+  }
   const { name, dataUrl } = CITY_INFO[city];
   const { stations } = require('.' + dataUrl);
   if (!stationIds.every((id) => Object.hasOwn(stations, id))) {
     return json(response, 400, { error: '住宿站不属于该城市。' });
   }
+  const started = Date.now();
+  const attempts = new Map();
+  const lastError = new Map();
   async function quoteStation(stationId) {
     const { name: stationName, coords } = stations[stationId];
+    attempts.set(stationId, (attempts.get(stationId) ?? 0) + 1);
     try {
       const quote = await getQuotes({ city: name, stationId, stationName: stationName.endsWith('站') ? stationName : `${stationName}地铁站`, coords, checkIn, checkOut, tier });
+      lastError.delete(stationId);
       return { stationId, ...quote };
     } catch (error) {
-      console.warn('FlyAI hotel lookup failed', { city, stationId, stationName: stations[stationId]?.name,
-        code: error.code === 'MODULE_NOT_FOUND' ? 'cli_missing' : 'lookup_failed',
-        message: error?.message?.slice(0, 300) || String(error).slice(0, 300),
-        stderr: (error?.stderr || '').toString().slice(0, 300)
-      });
+      const { httpStatus } = error ?? {};
+      lastError.set(stationId, Number.isInteger(httpStatus) ? { reason: 'upstream_http_error', httpStatus }
+        : { reason: error?.name === 'TimeoutError' ? 'timeout'
+          : error?.name === 'SyntaxError' ? 'invalid_json' : 'provider_error' });
       return { stationId, unavailable: true };
     }
   }
@@ -548,6 +684,15 @@ async function hotelQuotesResponse(request, response, getQuotes) {
       if (needsRetry(quote)) quotes[index] = await quoteStation(quote.stationId);
     }
   }
+  if (response.destroyed) return;
+  const summary = quotes.map(({ stationId, unavailable, sampleCount, reason }) => ({
+    stationId, stationName: stations[stationId].name, attempts: attempts.get(stationId),
+    outcome: unavailable ? 'lookup_failed' : sampleCount > 0 ? 'quoted' : 'no_matching_quotes',
+    sampleCount: unavailable ? null : sampleCount,
+    ...(unavailable ? lastError.get(stationId) : { reason })
+  }));
+  const log = summary.some((station) => station.outcome === 'lookup_failed') ? console.warn : console.info;
+  log('[hotel-quotes]', JSON.stringify({ city, tier, elapsedMs: Date.now() - started, stations: summary }));
   return json(response, 200, { quotes, radiusMeters: RADIUS_METERS, sampleLimit: MAX_SAMPLES });
 }
 
@@ -590,12 +735,16 @@ function createServer(search, options = {}) {
       if (url.pathname === '/api/summary') {
         const facts = summaryFactsFromInput(body);
         if (!facts) return json(response, 400, { error: '总结所需的信息不完整。' });
-        if (!writeSummary) return json(response, 503, { error: 'AI 整理暂未配置，可使用模板。' });
+        if (!writeSummary) {
+          logSummaryFailure('missing_config');
+          return json(response, 503, { error: 'AI 整理暂未配置，可使用模板。' });
+        }
         try {
           const text = await writeSummary(facts);
           if (!text) return json(response, 502, { error: 'AI 暂时不可用，可使用模板。' });
           return json(response, 200, { text });
         } catch {
+          logSummaryFailure('summary_error');
           return json(response, 502, { error: 'AI 暂时不可用，可使用模板。' });
         }
       }
@@ -637,20 +786,17 @@ function createServer(search, options = {}) {
       if (stationTrip && (stationIds.length !== 1 || !Object.hasOwn(stations, destinationStationId))) {
         return json(response, 400, { error: '请选择一个住宿站和当前城市的目的地。' });
       }
+      const tripRequest = stationTrip ? new AbortController() : null;
+      if (tripRequest) response.once('close', () => tripRequest.abort());
       const results = await Promise.all(stationIds.map(async (stationId) => {
         try {
           const station = stations[stationId];
-          if (stationTrip && stationId === destinationStationId) {
-            const walking = await accessLeg(searchAccess, lastMode, station.coords, destination);
-            return { stationId, route: { legs: [], metroSeconds: 0, walking } };
+          if (stationTrip) {
+            return await findStationTrip({ cityId, stationId, station, destination, destinationStationId,
+              destinationStation: stations[destinationStationId], lastMode, signal: tripRequest.signal, transit, searchAccess });
           }
           const route = await transit(TRANSIT_CITY_CODES[cityId], station.coords, destination,
-            origin || stationTrip ? station.name : undefined, Boolean(stationTrip));
-          if (stationTrip) {
-            if (!route) return { stationId, route: null, error: '暂时查不到从本站去这个地点的地铁路线。' };
-            const walking = await accessLeg(searchAccess, lastMode, route.alightingCoords, destination);
-            return { stationId, route: { legs: route.legs, metroSeconds: route.metroSeconds, walking } };
-          }
+            origin ? station.name : undefined);
           if (!origin) return { stationId, route };
           if (!route) return { stationId, route: null, error: '未查到从这个站上车的地铁路线，请试试其他站。' };
           const { boardingCoords, alightingCoords, metroSeconds, legs } = route;
@@ -660,11 +806,12 @@ function createServer(search, options = {}) {
           ]);
           return { stationId, route: { legs, metroSeconds, access: { first, last } } };
         } catch (error) {
-          const known = ['高德查路线超时，请重试。', '高德 Web 服务 Key 无效或缺少公交路线权限。'];
+          const known = ['高德查路线超时，请重试。', TRANSIT_KEY_ERROR];
           return { stationId, route: null, error: known.includes(error.message) ? error.message : '该站暂时查不到路线。' };
         }
       }));
-      return json(response, 200, { results });
+      if (!response.destroyed) return json(response, 200, { results });
+      return;
     }
     if (request.method !== 'GET') return json(response, 405, { error: '仅支持 GET 请求。' });
 
@@ -673,7 +820,7 @@ function createServer(search, options = {}) {
       if (!Object.hasOwn(CITY_INFO, cityId)) return json(response, 400, { error: '请选择已支持的城市。' });
       if (!getDistricts) return json(response, 503, { error: '行政区查询需要配置高德 Web 服务 Key。' });
       try {
-        return json(response, 200, await getDistricts(CITY_INFO[cityId].region));
+        return json(response, 200, await getDistricts(CITY_INFO[cityId].region, cityId));
       } catch {
         return json(response, 502, { error: '暂时查不到行政区界，请稍后重试。' });
       }

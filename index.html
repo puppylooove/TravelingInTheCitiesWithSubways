@@ -50,7 +50,6 @@
           <div class="city-input"><input id="point-query" maxlength="80" autocomplete="off" placeholder="搜索想去的地方">
             <button class="secondary" id="point-submit" type="submit">搜索</button>
           </div>
-          <p id="map-station-hint" class="map-station-hint" hidden>点击地图上的地铁站，可切换住宿站。</p>
           <p id="point-feedback" class="feedback" role="status"></p>
           <div id="point-matches" class="place-matches"></div>
         </form>
@@ -68,26 +67,40 @@
     <section id="results-page" class="layout" hidden>
       <div class="section-heading">
         <h1 id="results-title" tabindex="-1">沿上海地铁找住宿</h1>
-        <p class="lede">选一个住宿站，看看去每个地点怎么走。</p>
+        <p class="lede">选全目的地，我来推荐住宿站</p>
       </div>
       <div class="trip-bar">
         <div id="trip-points" aria-label="已选地点" class="chip-list"></div>
       </div>
       <div id="map-workspace" class="map-workspace">
-        <div class="map-frame">
-          <canvas id="metro-map" aria-label="完整地铁图。点击站点切换住宿站，也可用下方站点按钮切换。" role="img"></canvas>
-          <div id="station-tooltip" class="station-tooltip" role="tooltip" hidden></div>
-          <div id="map-title" class="map-label">上海地铁全线网</div>
-          <div class="map-layers" aria-label="地图图层">
-            <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部地铁</button>
-            <button id="district-toggle" class="secondary" type="button" aria-pressed="false">显示行政区</button>
+        <div id="map-sidebar" class="map-sidebar">
+          <section id="lodging-current" class="lodging-current" aria-labelledby="lodging-title" hidden>
+            <h2 id="lodging-title" aria-live="polite">住在<span id="lodging-station-name" class="lodging-station-name"></span>附近</h2>
+            <div class="lodging-heading">
+              <a id="lodging-ctrip" class="secondary" target="_blank" rel="noopener noreferrer">复制站名并打开携程</a>
+              <a id="lodging-fliggy" class="secondary" href="https://www.fliggy.com/?tab=hotel" target="_blank" rel="noopener noreferrer">复制站名并打开飞猪</a>
+            </div>
+            <p id="lodging-copy-status" class="station-notes" role="status"></p>
+            <button id="view-lodging-trips" class="back" type="button">查看出行路线 ↓</button>
+          </section>
+        </div>
+        <div class="map-column">
+          <div class="map-frame">
+            <canvas id="metro-map" aria-label="完整地铁图。点击站点切换住宿站，也可用下方站点按钮切换。" role="img"></canvas>
+            <div id="station-tooltip" class="station-tooltip" role="tooltip" hidden></div>
+            <div id="map-title" class="map-label">上海地铁全线网</div>
+            <div class="map-layers" aria-label="地图图层">
+              <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部地铁</button>
+              <button id="district-toggle" class="secondary" type="button" aria-pressed="false">显示行政区</button>
+            </div>
+            <div class="map-keys"><span><i data-point-role="boarding"></i>当前住宿站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span><i data-point-role="preview"></i>查询预览</span><span><i class="dark"></i>行程线路</span><span id="walk-key" hidden><i class="walk"></i>步行示意</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
+            <div class="map-controls" aria-label="地图缩放">
+              <button type="button" data-zoom="in" aria-label="放大地图">+</button>
+              <button type="button" data-zoom="out" aria-label="缩小地图">−</button>
+              <button type="button" data-zoom="reset" aria-label="重置地图">⟲</button>
+            </div>
           </div>
-          <div class="map-keys"><span><i data-point-role="boarding"></i>当前住宿站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span id="preview-key" hidden><i data-point-role="preview"></i>预览地点</span><span><i class="dark"></i>行程线路</span><span id="walk-key" hidden><i class="walk"></i>步行示意</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
-          <div class="map-controls" aria-label="地图缩放">
-            <button type="button" data-zoom="in" aria-label="放大地图">+</button>
-            <button type="button" data-zoom="out" aria-label="缩小地图">−</button>
-            <button type="button" data-zoom="reset" aria-label="重置地图">⟲</button>
-          </div>
+          <p class="map-station-hint">点击地图上的地铁站，可切换住宿站。</p>
         </div>
       </div>
       <p id="district-feedback" class="station-notes" role="status" hidden></p>
@@ -108,12 +121,8 @@
         <p id="hotel-quotes-status" class="station-notes" role="status"></p>
       </form>
       <div id="recommendations" class="recommendations"></div>
-      <section id="lodging-panel" class="station-panel" aria-labelledby="lodging-title" hidden>
-        <div class="lodging-heading">
-          <h2 id="lodging-title" tabindex="-1"></h2>
-          <a id="lodging-ctrip" class="secondary" target="_blank" rel="noopener noreferrer">复制站名并打开携程</a>
-          <a id="lodging-fliggy" class="secondary" href="https://www.fliggy.com/?tab=hotel" target="_blank" rel="noopener noreferrer">复制站名并打开飞猪</a>
-        </div>
+      <section id="lodging-panel" class="station-panel" aria-labelledby="lodging-routes-title" hidden>
+        <h2 id="lodging-routes-title" tabindex="-1">从<span id="lodging-route-station-name" class="lodging-station-name"></span>去各目的地</h2>
         <details id="station-panel" class="lodging-stations" hidden>
           <summary>查看当前线路上本站附近的站和酒店价格</summary>
           <div id="station-list" class="lodging-station-list"></div>

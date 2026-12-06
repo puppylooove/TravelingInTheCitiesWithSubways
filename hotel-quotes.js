@@ -61,7 +61,7 @@ function mcpCall({ apiKey, signSecret, toolName, args, timeoutMs = 15_000 }) {
       });
     });
     req.on('error', reject);
-    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.on('timeout', () => { req.destroy(Object.assign(new Error('FlyAI MCP timed out'), { name: 'TimeoutError' })); });
     req.write(body);
     req.end();
   });
@@ -80,7 +80,7 @@ function findHotels(apiKey) {
       limit: 10
     };
     const { status, body } = await mcpCall({ apiKey, signSecret: DEFAULT_SIGN_SECRET, toolName: 'search_hotels', args });
-    if (status !== 200) throw new Error(`FlyAI MCP ${status}: ${body.slice(0, 200)}`);
+    if (status !== 200) throw Object.assign(new Error('FlyAI MCP HTTP error'), { httpStatus: status });
     const response = JSON.parse(body);
     if (!response?.result?.content?.length) throw new Error('FlyAI MCP empty result');
     const text = response.result.content.find((c) => c.type === 'text')?.text;
