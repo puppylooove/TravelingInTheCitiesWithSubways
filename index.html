@@ -27,7 +27,7 @@
         <p class="lede">想去的地方有点多？找个去哪儿都顺路的住宿站。</p>
         <form id="city-form">
           <label for="city">目的地城市</label>
-          <div class="city-input"><select id="city" required></select>
+          <div class="city-input"><div class="city-select"><select id="city" required></select></div>
           <button class="primary" id="city-next" type="submit">选择景点</button></div>
           <p id="supported-cities" class="station-notes"></p>
           <p class="feedback" id="city-error" role="status"></p>
@@ -46,7 +46,7 @@
       </div>
       <div id="places-search">
         <form id="point-form">
-          <label for="point-query">添加目的地</label>
+          <label for="point-query">新增目的地</label>
           <div class="city-input"><input id="point-query" maxlength="80" autocomplete="off" placeholder="搜索想去的地方">
             <button class="secondary" id="point-submit" type="submit">搜索</button>
           </div>
@@ -67,20 +67,34 @@
     <section id="results-page" class="layout" hidden>
       <div class="section-heading">
         <h1 id="results-title" tabindex="-1">沿上海地铁找住宿</h1>
-        <p class="lede">选全目的地，我来推荐住宿站</p>
       </div>
       <div class="trip-bar">
         <div id="trip-points" aria-label="已选地点" class="chip-list"></div>
       </div>
       <div id="map-workspace" class="map-workspace">
+        <form id="hotel-quotes-form" class="hotel-quotes-form" hidden>
+          <p class="hotel-quotes-intro">选择日期与酒店档次，我来帮你比价</p>
+          <label>入住日期 <input id="hotel-check-in" type="date" required></label>
+          <label>退房日期 <input id="hotel-check-out" type="date" required></label>
+          <div class="hotel-tier-field">
+            <label for="hotel-tier">酒店档次</label>
+            <div class="hotel-tier-controls">
+              <select id="hotel-tier">
+                <option value="3" data-label="舒适型">三档（舒适型）</option>
+                <option value="4" data-label="高档型">四档（高档型）</option>
+                <option value="5" data-label="豪华型">五档（豪华型）</option>
+              </select>
+              <span class="hotel-quotes-help">
+                <button id="hotel-quotes-help" type="button" aria-label="酒店报价说明" aria-describedby="hotel-quotes-tip">!</button>
+                <span id="hotel-quotes-tip" role="tooltip">飞猪返回的站点直线 800 米内同档酒店报价，取最近 5 家。选中站点可打开飞猪查看。</span>
+              </span>
+              <p id="hotel-quotes-status" class="station-notes" role="status"></p>
+            </div>
+          </div>
+        </form>
         <div id="map-sidebar" class="map-sidebar">
           <section id="lodging-current" class="lodging-current" aria-labelledby="lodging-title" hidden>
-            <h2 id="lodging-title" aria-live="polite">住在<span id="lodging-station-name" class="lodging-station-name"></span>附近</h2>
-            <div class="lodging-heading">
-              <a id="lodging-ctrip" class="secondary" target="_blank" rel="noopener noreferrer">复制站名并打开携程</a>
-              <a id="lodging-fliggy" class="secondary" href="https://www.fliggy.com/?tab=hotel" target="_blank" rel="noopener noreferrer">复制站名并打开飞猪</a>
-            </div>
-            <p id="lodging-copy-status" class="station-notes" role="status"></p>
+            <h2 id="lodging-title" aria-live="polite">推荐住在<span id="lodging-station-name" class="lodging-station-name"></span>附近</h2>
             <button id="view-lodging-trips" class="back" type="button">查看出行路线 ↓</button>
           </section>
         </div>
@@ -93,38 +107,32 @@
               <button id="all-lines-toggle" class="secondary" type="button" aria-pressed="false">显示全部地铁</button>
               <button id="district-toggle" class="secondary" type="button" aria-pressed="false">显示行政区</button>
             </div>
-            <div class="map-keys"><span><i data-point-role="boarding"></i>当前住宿站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span><i data-point-role="preview"></i>查询预览</span><span><i class="dark"></i>行程线路</span><span id="walk-key" hidden><i class="walk"></i>步行示意</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
+            <div class="map-keys"><span><i data-point-role="boarding"></i>当前住宿站</span><span><i data-point-role="place"></i>已选景点</span><span><i data-point-role="added"></i>新增点位</span><span id="preview-key" hidden><i data-point-role="preview"></i>查询预览</span><span><i class="dark"></i>行程线路</span><span id="walk-key" hidden><i class="walk"></i>步行示意</span><span id="district-key" hidden><i class="district-key"></i>行政区界</span></div>
             <div class="map-controls" aria-label="地图缩放">
               <button type="button" data-zoom="in" aria-label="放大地图">+</button>
               <button type="button" data-zoom="out" aria-label="缩小地图">−</button>
               <button type="button" data-zoom="reset" aria-label="重置地图">⟲</button>
             </div>
           </div>
-          <p class="map-station-hint">点击地图上的地铁站，可切换住宿站。</p>
+          <p class="map-station-hint">点击地图上的地铁站，可任意切换住宿站。</p>
         </div>
       </div>
       <p id="district-feedback" class="station-notes" role="status" hidden></p>
       <div class="rec-heading">
-        <h2>推荐住宿站</h2>
+        <h2 id="lodging-recommendations-title" tabindex="-1">更多推荐住宿站</h2>
       </div>
-      <form id="hotel-quotes-form" class="hotel-quotes-form" hidden>
-        <label>入住日期 <input id="hotel-check-in" type="date" required></label>
-        <label>退房日期 <input id="hotel-check-out" type="date" required></label>
-        <label>酒店档次
-          <select id="hotel-tier">
-            <option value="3" data-label="舒适型">三档（舒适型）</option>
-            <option value="4" data-label="高档型">四档（高档型）</option>
-            <option value="5" data-label="豪华型">五档（豪华型）</option>
-          </select>
-        </label>
-        <button id="hotel-quotes-submit" class="secondary" type="submit">比较附近住宿价格</button>
-        <p id="hotel-quotes-status" class="station-notes" role="status"></p>
-      </form>
       <div id="recommendations" class="recommendations"></div>
       <section id="lodging-panel" class="station-panel" aria-labelledby="lodging-routes-title" hidden>
-        <h2 id="lodging-routes-title" tabindex="-1">从<span id="lodging-route-station-name" class="lodging-station-name"></span>去各目的地</h2>
+        <div class="lodging-heading">
+          <h2 id="lodging-routes-title" tabindex="-1">从<span id="lodging-route-station-name" class="lodging-station-name"></span>去各目的地</h2>
+          <div class="lodging-booking-actions">
+            <a id="lodging-ctrip" class="secondary" target="_blank" rel="noopener noreferrer">打开携程</a>
+            <a id="lodging-fliggy" class="secondary" href="https://www.fliggy.com/?tab=hotel" target="_blank" rel="noopener noreferrer">打开飞猪</a>
+          </div>
+        </div>
+        <p id="lodging-copy-status" class="station-notes" role="status"></p>
         <details id="station-panel" class="lodging-stations" hidden>
-          <summary>查看当前线路上本站附近的站和酒店价格</summary>
+          <summary id="lodging-stations-title">点击查看<span id="lodging-stations-line"></span><span id="lodging-stations-name" class="lodging-station-name"></span>附近的站与酒店价格</summary>
           <div id="station-list" class="lodging-station-list"></div>
           <div class="quote-row">
             <span class="quote-row-label">酒店报价</span>
@@ -170,12 +178,18 @@
     <h2 id="summary-title">生成分享文案</h2>
     <p class="station-notes">勾选要写进总结的住宿站，文字可以改完再复制。</p>
     <div id="summary-stations" class="summary-stations" role="group" aria-label="要总结的住宿站"></div>
-    <p id="summary-status" class="station-notes" role="status"></p>
+    <div class="summary-progress">
+      <span id="summary-loading" class="restore-spinner" aria-hidden="true" hidden></span>
+      <p id="summary-status" class="station-notes" role="status"></p>
+    </div>
     <div class="summary-preview-head">
       <label class="summary-preview-label" for="summary-text">总结预览</label>
-      <button class="primary" id="summary-copy" type="button">复制</button>
+      <div class="summary-preview-actions">
+        <button class="primary" id="summary-generate" type="button">生成文案</button>
+        <button class="primary" id="summary-copy" type="button" disabled>复制</button>
+      </div>
     </div>
-    <textarea id="summary-text" class="summary-text" rows="9"></textarea>
+    <textarea id="summary-text" class="summary-text" rows="9" readonly></textarea>
     <div class="share-actions">
       <button class="secondary" id="summary-close" type="button">关闭</button>
     </div>

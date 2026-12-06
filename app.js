@@ -625,6 +625,8 @@ function startApp() {
   let searchTimer;
   let searchRequest;
   let recommendation = [];
+  let hotelQuoteKey = '';
+  let hotelQuoteTimer;
   let hotelQuoteRequest;
   let hotelQuotes;
   let stationQuote;
@@ -765,7 +767,7 @@ function startApp() {
       updatePlaces();
     }
     if (index === 2) {
-      $('map-sidebar').prepend($('point-form'));
+      $('map-sidebar').append($('point-form'));
       updateResults();
     }
     if (index !== 0) {
@@ -813,12 +815,11 @@ function startApp() {
     $('hotel-tier').value = String(state.tier);
     setLastMode(state.mode);
     updatePlaces();
+    if (state.lineId) setLodgingStation(state.lineId, state.stationId);
     showPage(2);
-    if (state.lineId) openLine(state.lineId, state.stationId);
   }
 
-  function querySharedTrip(state) {
-    if (state.checkIn && state.checkOut && recommendation.length) $('hotel-quotes-form').requestSubmit();
+  function querySharedTrip() {
     if (activeStationId) queryStationQuote(activeStationId);
     const [firstCard] = lodgingTrips ? lodgingTrips.cards.values() : [];
     if (firstCard && !firstCard.requested) loadLodgingTrip(lodgingTrips, firstCard);
@@ -863,7 +864,7 @@ function startApp() {
     applyShareState(state);
     setRestoreLoading(false);
     updateCover();
-    querySharedTrip(state);
+    querySharedTrip();
     showToast('已还原分享的行程，正在按同样的条件查询最新报价。');
   }
 
@@ -941,12 +942,14 @@ function startApp() {
   const summaryDialog = $('summary-dialog');
   const summaryText = $('summary-text');
   const summaryStatus = $('summary-status');
+  const summaryGenerate = $('summary-generate');
+  const summaryLoading = $('summary-loading');
+  const summaryCopy = $('summary-copy');
   let summaryRows = new Map();
   let summaryCommutes = new Map();
   let summaryCommuteKey = '';
   let summaryCommuteRequest;
   let summaryAiRequest;
-  let summaryAiTimer;
 
   // 只列出已经查过报价的站点，顺序与推荐卡一致。
   function summaryItems() {
@@ -1011,38 +1014,42 @@ function startApp() {
       const row = element('label', undefined, 'summary-row');
       const input = element('input');
       input.type = 'checkbox';
-      input.checked = item.ok; // 默认只勾选有报价的站
       input.setAttribute('aria-label', `总结${item.name}`);
       row.append(input, element('span', item.name, 'summary-station-name'));
       row.append(element('span', item.ok
         ? `均价 ¥${item.mean}${hotelQuotes.unit} · 中位价 ¥${item.median}${hotelQuotes.unit} · 样本 ${item.sampleCount} 家`
         : item.reasonLabel, 'summary-station-quote'));
       if (!item.ok) row.append(element('span', '没查到，可选上', 'summary-badge'));
-      input.addEventListener('change', refreshSummary);
+      input.addEventListener('change', resetSummaryDraft);
       list.append(row);
       summaryRows.set(item.stationId, { item, input });
     }
   }
 
-  function refreshSummary() {
-    window.clearTimeout(summaryAiTimer);
+  function resetSummaryDraft() {
     summaryAiRequest?.abort();
     summaryAiRequest = undefined;
-    if (!summaryDialog.open) return;
-    const facts = summaryFacts();
-    summaryText.value = buildSummaryTemplate(facts);
-    $('summary-copy').disabled = !facts.stations.some((station) => station.ok);
-    if (!facts.stations.some((station) => station.ok)) {
-      summaryStatus.textContent = '勾选至少一个查到报价的站点。';
-      return;
-    }
-    summaryStatus.textContent = '正在整理文字…';
-    const request = new AbortController();
-    summaryAiRequest = request;
-    summaryAiTimer = window.setTimeout(() => requestSummaryAi(facts, request), 400);
+    summaryLoading.hidden = true;
+    summaryCopy.disabled = true;
+    summaryText.readOnly = true;
+    summaryText.value = '';
+    const valid = [...summaryRows.values()].some(({ item, input }) => item.ok && input.checked);
+    summaryGenerate.disabled = !valid;
+    summaryStatus.textContent = valid ? '' : '勾选至少一个查到报价的站点。';
   }
 
-  async function requestSummaryAi(facts, request) {
+  async function generateSummaryCopy() {
+    if (!summaryDialog.open || summaryAiRequest) return;
+    const facts = summaryFacts();
+    if (!facts.stations.some((station) => station.ok)) return;
+    summaryText.value = '';
+    summaryCopy.disabled = true;
+    summaryText.readOnly = true;
+    summaryLoading.hidden = false;
+    summaryGenerate.disabled = true;
+    summaryStatus.textContent = '正在生成…';
+    const request = new AbortController();
+    summaryAiRequest = request;
     try {
       const { text } = await postJson('/api/summary', {
         city: facts.city,
@@ -1052,17 +1059,18 @@ function startApp() {
         place: facts.place,
         stations: facts.stations
       }, request.signal);
-      if (summaryAiRequest !== request) return;
+      if (summaryAiRequest !== request || !summaryDialog.open) return;
       if (typeof text !== 'string' || !text.trim()) throw new Error('总结内容为空');
       summaryText.value = text;
-      summaryStatus.textContent = '已由 AI 整理成消息，数字来自报价结果，可直接复制或再改。';
+      summaryStatus.textContent = '已由 AI 整理成消息，数字来自报价结果。';
       track('Summary.aiResult', {
         success: true,
         stationCount: facts.stations.length,
         chars: text.length
       });
     } catch (error) {
-      if (summaryAiRequest !== request || error?.name === 'AbortError') return;
+      if (summaryAiRequest !== request || !summaryDialog.open || error?.name === 'AbortError') return;
+      summaryText.value = buildSummaryTemplate(facts);
       summaryStatus.textContent = 'AI 暂时不可用，已用模板拼好，可直接复制。';
       track('Summary.aiResult', {
         success: false,
@@ -1070,7 +1078,13 @@ function startApp() {
         chars: summaryText.value.length
       });
     } finally {
-      if (summaryAiRequest === request) summaryAiRequest = undefined;
+      if (summaryAiRequest === request) {
+        summaryAiRequest = undefined;
+        summaryLoading.hidden = true;
+        summaryCopy.disabled = !summaryText.value;
+        summaryText.readOnly = summaryCopy.disabled;
+        summaryGenerate.disabled = false;
+      }
     }
   }
 
@@ -1103,7 +1117,6 @@ function startApp() {
       }
       summaryCommutes = minutes;
       summaryCommuteKey = key;
-      if (summaryDialog.open) refreshSummary();
     } catch {
       // 通勤时长查不到时，总结只写报价。
     } finally {
@@ -1112,14 +1125,12 @@ function startApp() {
   }
 
   function resetSummary() {
-    window.clearTimeout(summaryAiTimer);
-    summaryAiRequest?.abort();
-    summaryAiRequest = undefined;
     summaryCommuteRequest?.abort();
     summaryCommuteRequest = undefined;
     summaryRows.clear();
     summaryCommutes.clear();
     summaryCommuteKey = '';
+    resetSummaryDraft();
     if (summaryDialog.open) summaryDialog.close();
   }
 
@@ -1135,18 +1146,17 @@ function startApp() {
       summaryDialog.open = true;
     }
     renderSummaryStations();
-    refreshSummary();
+    resetSummaryDraft();
     loadSummaryCommutes();
   }
 
   $('generate-summary').addEventListener('click', openSummary);
+  summaryGenerate.addEventListener('click', generateSummaryCopy);
   $('summary-close').addEventListener('click', () => summaryDialog.close());
   summaryDialog.addEventListener('close', () => {
-    window.clearTimeout(summaryAiTimer);
-    summaryAiRequest?.abort();
-    summaryAiRequest = undefined;
+    if (!summaryDialog.open) resetSummaryDraft();
   });
-  $('summary-copy').addEventListener('click', async () => {
+  summaryCopy.addEventListener('click', async () => {
     if (!summaryText.value.trim()) return;
     try {
       await navigator.clipboard.writeText(summaryText.value);
@@ -1246,14 +1256,17 @@ function startApp() {
   function updateResults() {
     $('trip-points').replaceChildren(...Array.from(points, ([id, point]) => pointChip(id, point, updateResults)));
     if (!points.size) $('trip-points').append(element('span', '添加地点后即可查看推荐。'));
-    const next = network.rankStations([...points.values()]);
-    if (recommendation.map((rec) => rec.stationId).join() !== next.map((rec) => rec.stationId).join()) resetHotelQuotes();
-    recommendation = next;
+    recommendation = network.rankStations([...points.values()]);
+    if (!activeStationId && recommendation[0]) {
+      const { line, stationId } = recommendation[0];
+      setLodgingStation(line.id, stationId);
+    }
     refreshMapJourney();
     renderRecommendations();
     renderStations();
     renderLodgingTrips();
     drawMap(map);
+    refreshHotelQuotes();
   }
 
   function renderRecommendations() {
@@ -1284,10 +1297,11 @@ function startApp() {
   recommendationObserver.observe($('recommendations'));
 
   function resetHotelQuotes() {
+    window.clearTimeout(hotelQuoteTimer);
+    hotelQuoteKey = '';
     hotelQuoteRequest?.abort();
     hotelQuoteRequest = undefined;
     hotelQuotes = undefined;
-    $('hotel-quotes-submit').disabled = false;
     $('hotel-quotes-status').textContent = '';
     resetSummary();
   }
@@ -1405,48 +1419,61 @@ function startApp() {
     if (stationQuote) queryStationQuote(stationQuote.stationId);
   }
 
-  $('hotel-quotes-form').addEventListener('input', (event) => {
-    if (event.target.id === 'hotel-tier') return;
-    resetHotelQuotes();
-    renderRecommendations();
+  function hotelFiltersChanged() {
     updateFliggyLink();
     refreshStationQuote();
-  });
-  $('hotel-tier').addEventListener('change', () => {
-    if (hotelQuoteRequest || hotelQuotes) $('hotel-quotes-form').requestSubmit();
-    refreshStationQuote();
-  });
-  $('hotel-quotes-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
+    refreshHotelQuotes();
+  }
+
+  const hotelQuoteForm = $('hotel-quotes-form');
+  hotelQuoteForm.addEventListener('input', hotelFiltersChanged);
+  hotelQuoteForm.addEventListener('change', hotelFiltersChanged);
+  hotelQuoteForm.addEventListener('submit', (event) => event.preventDefault());
+  $('hotel-quotes-help').addEventListener('click', (event) => event.currentTarget.focus());
+
+  function refreshHotelQuotes() {
     const checkIn = $('hotel-check-in').value;
     const checkOut = $('hotel-check-out').value;
     const tier = $('hotel-tier').selectedOptions[0];
-    if (!recommendation.length || !checkIn || !checkOut) return;
+    const stationIds = recommendation.map(({ stationId }) => stationId);
+    const query = { city: cityId, stationIds, checkIn, checkOut, tier: Number(tier?.value) };
+    const key = JSON.stringify(query);
+    if (hotelQuoteKey === key) return;
 
     resetHotelQuotes();
+    hotelQuoteKey = key;
     renderRecommendations();
+    if (!stationIds.length || !checkIn || !checkOut || !tier) return;
+    if (checkIn < new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })) {
+      $('hotel-quotes-status').textContent = '入住日期不能早于今天。';
+      return;
+    }
     if (checkOut <= checkIn) {
       $('hotel-quotes-status').textContent = '退房日期需晚于入住日期。';
       return;
     }
+    $('hotel-quotes-status').textContent = '正在查询酒店价格...';
+    hotelQuoteTimer = window.setTimeout(() => queryHotelQuotes(query, tier.dataset.label), 250);
+  }
+
+  async function queryHotelQuotes(query, tierLabel) {
+    const { city: cityId, stationIds, checkIn, checkOut, tier } = query;
     const request = new AbortController();
     hotelQuoteRequest = request;
-    $('hotel-quotes-submit').disabled = true;
-    $('hotel-quotes-status').textContent = '正在查询飞猪报价…';
-    const stationIds = recommendation.map(({ stationId }) => stationId);
-    const metrics = { cityId, tier: Number(tier.value), stationCount: stationIds.length };
+    const metrics = { cityId, tier, stationCount: stationIds.length };
     try {
-      const { quotes, radiusMeters, sampleLimit } = await postJson('/api/hotel-quotes', {
-        city: cityId, stationIds, checkIn, checkOut, tier: Number(tier.value)
-      }, request.signal);
+      const { quotes, radiusMeters, sampleLimit } = await postJson('/api/hotel-quotes', query, request.signal);
       if (hotelQuoteRequest !== request) return;
       hotelQuotes = {
         byStation: new Map(quotes.map((quote) => [quote.stationId, quote])),
-        tierLabel: tier.dataset.label,
+        tierLabel,
         radiusMeters,
         unit: Date.parse(checkOut) - Date.parse(checkIn) === 86_400_000 ? '/晚' : ''
       };
-      $('hotel-quotes-status').textContent = `飞猪返回的站点直线 ${radiusMeters} 米内同档酒店报价，取最近 ${sampleLimit} 家。选中站点可打开飞猪查看。`;
+      const viewPrices = element('a', '查询完成，查看价格');
+      viewPrices.href = '#lodging-recommendations-title';
+      $('hotel-quotes-status').replaceChildren(viewPrices);
+      $('hotel-quotes-tip').textContent = `飞猪返回的站点直线 ${radiusMeters} 米内同档酒店报价，取最近 ${sampleLimit} 家。选中站点可打开飞猪查看。`;
       renderRecommendations();
       const quotedStationCount = quotes.filter((quote) => !quote.unavailable && quote.sampleCount > 0).length;
       const unavailableStationCount = quotes.filter((quote) => quote.unavailable).length;
@@ -1456,12 +1483,9 @@ function startApp() {
       $('hotel-quotes-status').textContent = error.message;
       track('HotelQuote.compareResult', { ...metrics, quotedStationCount: 0, unavailableStationCount: stationIds.length, success: false });
     } finally {
-      if (hotelQuoteRequest === request) {
-        hotelQuoteRequest = undefined;
-        $('hotel-quotes-submit').disabled = false;
-      }
+      if (hotelQuoteRequest === request) hotelQuoteRequest = undefined;
     }
-  });
+  }
 
   function refreshMapJourney() {
     const candidate = activeStationId ? { line: lineById.get(activeLine), stationId: activeStationId } : recommendation[0];
@@ -1476,13 +1500,17 @@ function startApp() {
     mapJourney = { stationId, segments, walks };
   }
 
-  function openLine(id, stationId = '') {
+  function setLodgingStation(id, stationId) {
     if (activeStationId !== stationId) resetStationQuote();
     if (activeLine !== id) {
       activeLineLayout = groupLineSections(lineById.get(id));
     }
     activeLine = id;
     activeStationId = stationId;
+  }
+
+  function openLine(id, stationId = '') {
+    setLodgingStation(id, stationId);
     refreshMapJourney();
     renderRecommendations();
     renderStations();
@@ -1497,6 +1525,10 @@ function startApp() {
     panel.hidden = !line || !activeStationId;
     list.replaceChildren();
     if (!line) return;
+    if (activeStationId) {
+      $('lodging-stations-line').textContent = line.id;
+      $('lodging-stations-name').textContent = stationLabel(stations[activeStationId].name);
+    }
     for (const section of activeLineLayout.sections) {
       const { stationIds, type, from, to } = section;
       const group = element('div', undefined, 'station-section');
@@ -1565,8 +1597,9 @@ function startApp() {
   }
 
   $('view-lodging-trips').addEventListener('click', () => {
-    $('lodging-routes-title').focus({ preventScroll: true });
-    $('lodging-panel').scrollIntoView({ block: 'start' });
+    const heading = $('lodging-recommendations-title');
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
   });
 
   function renderLodgingTrips() {
@@ -1787,11 +1820,12 @@ function startApp() {
         });
         match.disabled = points.has(pointId);
         if (!pages[2].hidden) {
-          const preview = () => { if (!match.disabled) setPointPreview(place); };
           const leave = () => { if (previewPoint === place) setPointPreview(null); };
-          match.addEventListener('pointerenter', (event) => { if (event.pointerType === 'mouse') preview(); });
+          match.addEventListener('pointerenter', (event) => {
+            if (event.pointerType === 'mouse' && !match.disabled) setPointPreview(place, true);
+          });
           match.addEventListener('pointerleave', leave);
-          match.addEventListener('focus', preview);
+          match.addEventListener('focus', () => { if (!match.disabled) setPointPreview(place); });
           match.addEventListener('blur', leave);
         }
         match.append(element('strong', place.name + (match.disabled ? ' · 已添加' : '')));
@@ -1803,7 +1837,8 @@ function startApp() {
     }
   }
 
-  function setPointPreview(point) {
+  function setPointPreview(point, hovered = false) {
+    if (!point || hovered || previewPoint !== point) $('preview-key').hidden = !hovered;
     if (previewPoint === point) return;
     previewPoint = point;
     drawMap(map);
