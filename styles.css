@@ -73,7 +73,7 @@ canvas { display: block; width: 100%; }
 .place-card small { display: block; color: var(--muted); font-size: .875rem; font-weight: 500; }
 .page-action { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border); }
 #selection-count { color: var(--muted); }
-.trip-bar { margin-bottom: .8rem; }
+#results-page > :is(.section-heading, .trip-bar) { margin-bottom: .8rem; }
 #added-places { margin-bottom: 1rem; }
 .chip { border: 1px solid #cbd7cf; border-radius: 999px; background: var(--surface); color: var(--ink); padding: .35rem .68rem; font-size: .875rem; }
 .chip:hover { border-color: var(--accent); }
@@ -103,7 +103,8 @@ canvas { display: block; width: 100%; }
 .lodging-station-name { color: var(--map-boarding); }
 #lodging-copy-status { margin-top: .4rem; }
 #lodging-copy-status:empty { display: none; }
-#view-lodging-trips { color: #000; margin: 0; border: 1px solid transparent; padding-inline: .95rem; }
+#view-lodging-trips { color: #000; margin: .35rem 0 0; padding-inline-start: 0; }
+#view-lodging-trips:hover { background: transparent; }
 @media (min-width: 850px) {
   #results-page { width: min(1280px, calc(100% - 2rem)); }
   .map-workspace { grid-template-columns: minmax(17rem, 1fr) minmax(0, 2fr); column-gap: 16px; align-items: start; }
