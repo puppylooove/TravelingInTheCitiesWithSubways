@@ -1,2 +1,4 @@
 /config.local.json
 /node_modules/
+/.trae-html-share-packages/
+.DS_Store

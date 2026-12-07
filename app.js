@@ -592,6 +592,13 @@ function startApp() {
 
   const pages = ['city-page', 'places-page', 'results-page'].map($);
   const stepButtons = document.querySelectorAll('.steps button');
+  let currentPageIndex = 0;
+  const lodgingGuideStorageKey = 'ylz.lodgingGuideSeen';
+  let lodgingGuideStep = 'station';
+  let lodgingGuideTimer;
+  try {
+    if (localStorage.getItem(lodgingGuideStorageKey) === '1') lodgingGuideStep = '';
+  } catch { /* The guide can still be dismissed for the current page. */ }
   const map = $('metro-map');
   const styles = getComputedStyle(map);
   const pointColors = Object.fromEntries(['boarding', 'place', 'added', 'preview', 'preview-label'].map((role) =>
@@ -749,14 +756,7 @@ function startApp() {
     renderPlaceChoices();
   }
 
-  function showPage(index) {
-    if (index !== 2) {
-      stopPlaceSearch();
-      cancelLodgingTrips();
-      hideStationTooltip();
-      setPointPreview(null);
-    }
-    pages.forEach((page, i) => { page.hidden = index !== i; });
+  function updatePageState(index) {
     stepButtons.forEach((step, i) => {
       step.disabled = i >= index;
       if (index === i) step.setAttribute('aria-current', 'step');
@@ -774,9 +774,42 @@ function startApp() {
       $('point-query').placeholder = index === 1 ? '搜索想去的地方' : '输入地点名称或地址';
       queuePlaceSearch();
     }
-    window.scrollTo(0, 0);
     pages[index].querySelector('h1').focus({ preventScroll: true });
   }
+
+  function showPage(index, navigation = 'push') {
+    const state = history.state;
+    const depth = state?.lodgingDepth ?? 0;
+    const stepsBack = currentPageIndex - index;
+    if (navigation === 'push' && stepsBack > 0 && stepsBack <= depth) {
+      history.go(-stepsBack);
+      return;
+    }
+    if (navigation === 'replace') {
+      history.replaceState({ ...state, lodgingPage: index, lodgingDepth: 0 }, '');
+    } else if (navigation === 'push' && index !== currentPageIndex) {
+      const nextDepth = index === currentPageIndex + 1 ? depth + 1 : 0;
+      history.pushState({ ...state, lodgingPage: index, lodgingDepth: nextDepth }, '');
+    }
+    if (index !== 2) {
+      stopPlaceSearch();
+      cancelLodgingTrips();
+      hideStationTooltip();
+      setPointPreview(null);
+    }
+    currentPageIndex = index;
+    pages.forEach((page, i) => { page.hidden = i !== index; });
+    if (index !== 2) renderLodgingGuide();
+    window.scrollTo(0, 0);
+    updatePageState(index);
+  }
+
+  history.replaceState({ ...history.state, lodgingPage: 0, lodgingDepth: 0 }, '');
+  window.addEventListener('popstate', ({ state }) => {
+    const page = state?.lodgingPage;
+    if (!Number.isInteger(page) || !pages[page] || (page !== 0 && !cityId)) return;
+    showPage(page, 'history');
+  });
 
   const shareDialog = $('share-dialog');
   const shareLink = $('share-link');
@@ -800,7 +833,7 @@ function startApp() {
     const url = new URL(location.href);
     url.searchParams.delete(SHARE_PARAM);
     try {
-      history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+      history.replaceState(history.state, '', `${url.pathname}${url.search}${url.hash}`);
     } catch {
       // file:// 等场景不允许改写地址，忽略即可。
     }
@@ -816,7 +849,7 @@ function startApp() {
     setLastMode(state.mode);
     updatePlaces();
     if (state.lineId) setLodgingStation(state.lineId, state.stationId);
-    showPage(2);
+    showPage(2, 'replace');
   }
 
   function querySharedTrip() {
@@ -1237,6 +1270,40 @@ function startApp() {
   });
   $('show-results').addEventListener('click', () => showPage(2));
 
+  function renderLodgingGuide() {
+    const ready = !pages[2].hidden && !$('lodging-current').hidden && !$('hotel-quotes-form').hidden;
+    const stationGuide = $('station-guide');
+    if (!ready || lodgingGuideStep !== 'station') {
+      window.clearTimeout(lodgingGuideTimer);
+      lodgingGuideTimer = undefined;
+      stationGuide.hidden = true;
+    } else if (stationGuide.hidden && lodgingGuideTimer === undefined) {
+      lodgingGuideTimer = window.setTimeout(() => {
+        lodgingGuideTimer = undefined;
+        stationGuide.hidden = false;
+      }, 500);
+    }
+    $('quote-guide').hidden = !ready || lodgingGuideStep !== 'quote';
+  }
+
+  $('map-workspace').addEventListener('click', (event) => {
+    const action = event.target.closest('[data-lodging-guide]')?.dataset.lodgingGuide;
+    if (!action) return;
+    if (action === 'next') {
+      lodgingGuideStep = 'quote';
+      renderLodgingGuide();
+      $('quote-guide-done').focus({ preventScroll: true });
+      $('quote-guide').scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    lodgingGuideStep = '';
+    try {
+      localStorage.setItem(lodgingGuideStorageKey, '1');
+    } catch { /* Storage restrictions should not block navigation. */ }
+    renderLodgingGuide();
+    $(action === 'done' ? 'hotel-check-in' : 'view-lodging-trips').focus();
+  });
+
   function stationLabel(name) {
     return name.endsWith('站') ? name : `${name}站`;
   }
@@ -1265,6 +1332,7 @@ function startApp() {
     renderRecommendations();
     renderStations();
     renderLodgingTrips();
+    renderLodgingGuide();
     drawMap(map);
     refreshHotelQuotes();
   }
@@ -1472,6 +1540,10 @@ function startApp() {
       };
       const viewPrices = element('a', '查询完成，查看价格');
       viewPrices.href = '#lodging-recommendations-title';
+      viewPrices.addEventListener('click', (event) => {
+        event.preventDefault();
+        scrollToRecommendations();
+      });
       $('hotel-quotes-status').replaceChildren(viewPrices);
       $('hotel-quotes-tip').textContent = `飞猪返回的站点直线 ${radiusMeters} 米内同档酒店报价，取最近 ${sampleLimit} 家。选中站点可打开飞猪查看。`;
       renderRecommendations();
@@ -1596,11 +1668,13 @@ function startApp() {
     lodgingTrips = undefined;
   }
 
-  $('view-lodging-trips').addEventListener('click', () => {
+  function scrollToRecommendations() {
     const heading = $('lodging-recommendations-title');
     heading.focus({ preventScroll: true });
     heading.scrollIntoView({ block: 'start' });
-  });
+  }
+
+  $('view-lodging-trips').addEventListener('click', scrollToRecommendations);
 
   function renderLodgingTrips() {
     cancelLodgingTrips();

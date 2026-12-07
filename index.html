@@ -61,7 +61,7 @@
       </div>
       <div class="place-grid" id="place-list"></div>
       <div class="page-action">
-        <p id="selection-count" role="status"></p><button class="primary" id="show-results" type="button">查看地铁图</button>
+        <p id="selection-count" role="status"></p><button class="primary" id="show-results" type="button">查看住宿推荐</button>
       </div>
     </section>
     <section id="results-page" class="layout" hidden>
@@ -91,10 +91,25 @@
               <p id="hotel-quotes-status" class="station-notes" role="status"></p>
             </div>
           </div>
+          <div id="quote-guide" hidden>
+            <div class="lodging-guide" role="group" aria-label="住宿引导，第 2 步，共 2 步">
+              <p>选好日期和档次，就能比较推荐站附近的大致房价。</p>
+              <div class="lodging-guide-actions">
+                <button id="quote-guide-done" class="primary" type="button" data-lodging-guide="done">知道了</button>
+              </div>
+            </div>
+          </div>
         </form>
         <div id="map-sidebar" class="map-sidebar">
           <section id="lodging-current" class="lodging-current" aria-labelledby="lodging-title" hidden>
             <h2 id="lodging-title" aria-live="polite">推荐住在<span id="lodging-station-name" class="lodging-station-name"></span>附近</h2>
+            <div id="station-guide" class="lodging-guide" role="group" aria-label="住宿引导，第 1 步，共 2 步" hidden>
+              <p>这是根据你选的目的地推荐的住宿站。想比较其他站，也可以点地图上的站点。</p>
+              <div class="lodging-guide-actions">
+                <button class="secondary" type="button" data-lodging-guide="skip">跳过</button>
+                <button class="primary" type="button" data-lodging-guide="next">下一步</button>
+              </div>
+            </div>
             <button id="view-lodging-trips" class="back" type="button">查看出行路线 ↓</button>
           </section>
         </div>
