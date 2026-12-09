@@ -3,7 +3,7 @@ services:
     name: yanxianzhu
     runtime: node
     plan: free
-    buildCommand: node --check server.js && node --check app.js && node --check hotel-quotes.js
+    buildCommand: node --check server.js && node --check app.js && node --check hotel-quotes.js && node --check lodging-agent.js
     startCommand: node server.js
     healthCheckPath: /
     envVars:

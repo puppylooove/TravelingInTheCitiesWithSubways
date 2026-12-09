@@ -92,10 +92,11 @@
             </div>
           </div>
           <div id="quote-guide" hidden>
-            <div class="lodging-guide" role="group" aria-label="住宿引导，第 2 步，共 2 步">
+            <div class="lodging-guide" role="group" aria-label="住宿引导，第 2 步，共 3 步">
               <p>选好日期和档次，就能比较推荐站附近的大致房价。</p>
               <div class="lodging-guide-actions">
-                <button id="quote-guide-done" class="primary" type="button" data-lodging-guide="done">知道了</button>
+                <button class="secondary" type="button" data-lodging-guide="skip">跳过</button>
+                <button id="quote-guide-next" class="primary" type="button" data-lodging-guide="next">下一步</button>
               </div>
             </div>
           </div>
@@ -103,19 +104,41 @@
         <div id="map-sidebar" class="map-sidebar">
           <section id="lodging-current" class="lodging-current" aria-labelledby="lodging-title" hidden>
             <h2 id="lodging-title" aria-live="polite">推荐住在<span id="lodging-station-name" class="lodging-station-name"></span>附近</h2>
-            <div id="station-guide" class="lodging-guide" role="group" aria-label="住宿引导，第 1 步，共 2 步" hidden>
+            <div id="station-guide" class="lodging-guide" role="group" aria-label="住宿引导，第 1 步，共 3 步" hidden>
               <p>这是根据你选的目的地推荐的住宿站。想比较其他站，也可以点地图上的站点。</p>
               <div class="lodging-guide-actions">
                 <button class="secondary" type="button" data-lodging-guide="skip">跳过</button>
-                <button class="primary" type="button" data-lodging-guide="next">下一步</button>
+                <button id="station-guide-next" class="primary" type="button" data-lodging-guide="next">下一步</button>
               </div>
             </div>
             <button id="view-lodging-trips" class="back" type="button">查看出行路线 ↓</button>
+          </section>
+          <section id="stay-agent-panel" class="stay-agent-panel" aria-label="AI 住宿助手">
+            <div class="stay-agent-panel-heading">
+              <div><span class="stay-agent-mark" aria-hidden="true">✦</span><strong>AI 住宿助手</strong></div>
+            </div>
+            <div id="stay-agent-messages" class="stay-agent-messages" aria-live="polite" aria-label="对话内容">
+              <p class="stay-agent-bubble assistant">想好要去哪些地方后，告诉我几个人、哪天入住和退房，还有大概预算。我帮你看看住哪一站坐地铁更顺。</p>
+            </div>
+            <form id="stay-agent-form" class="stay-agent-form">
+              <label class="stay-agent-label" for="stay-agent-input">告诉我你的安排</label>
+              <textarea id="stay-agent-input" rows="2" maxlength="1200" placeholder="例如：3个人，12月29号住两晚，每间房每晚500以内"></textarea>
+              <div class="stay-agent-compose-footer">
+                <button id="stay-agent-send" class="primary stay-agent-send" type="submit">发送</button>
+              </div>
+            </form>
           </section>
         </div>
         <div class="map-column">
           <div class="map-frame">
             <canvas id="metro-map" aria-label="完整地铁图。点击站点切换住宿站，也可用下方站点按钮切换。" role="img"></canvas>
+            <div id="agent-guide" class="lodging-guide" role="group" aria-label="住宿引导，第 3 步，共 3 步" hidden>
+              <p>也可以试试 AI 住宿助手：告诉它几个人、入住和退房日期，以及预算（每间房或全体、每晚或全程），它会结合酒店报价和地铁通勤帮你比较住哪一站。</p>
+              <div class="lodging-guide-actions">
+                <button class="secondary" type="button" data-lodging-guide="skip">跳过</button>
+                <button id="agent-guide-done" class="primary" type="button" data-lodging-guide="done">知道了</button>
+              </div>
+            </div>
             <div id="station-tooltip" class="station-tooltip" role="tooltip" hidden></div>
             <div id="map-title" class="map-label">上海地铁全线网</div>
             <div class="map-layers" aria-label="地图图层">

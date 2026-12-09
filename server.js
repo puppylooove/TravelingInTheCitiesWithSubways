@@ -6,6 +6,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { CITY_INFO } = require('./cities-data.js');
 const { buildSummaryTemplate } = require('./app.js');
 const { findHotels, makeHotelQuotes, RADIUS_METERS, MAX_SAMPLES, HOTEL_TIERS } = require('./hotel-quotes.js');
+const { createLodgingAgent } = require('./lodging-agent.js');
 
 const TRANSIT_CITY_CODES = { shanghai: '021', beijing: '010', guangzhou: '020', hangzhou: '0571', chengdu: '028' };
 const MAX_COMPARE_STATIONS = 3;
@@ -96,7 +97,9 @@ function makePlaceSearch(apiKey, request = fetch) {
         !coords.every(Number.isFinite) || Math.abs(coords[0]) > 180 || Math.abs(coords[1]) > 90) continue;
       const address = typeof poi.address === 'string' ? poi.address.trim() : '';
       const district = typeof poi.adname === 'string' ? poi.adname.trim() : '';
-      unique.set(poi.id, { id: poi.id, name: poi.name.trim(), address, district, coords });
+      const adcode = typeof poi.adcode === 'string' && /^\d{6}$/.test(poi.adcode) ? poi.adcode : '';
+      if (!adcode || !adcode.startsWith(String(region).slice(0, 4))) continue;
+      unique.set(poi.id, { id: poi.id, name: poi.name.trim(), address, district, adcode, coords });
     }
     return [...unique.values()].sort((a, b) => Number(b.name === query) - Number(a.name === query));
   };
@@ -706,9 +709,35 @@ function createServer(search, options = {}) {
   const writeSummary = options.summary ?? (summaryReady ? makeSummaryCopy(storyteller) : null);
   const getDistricts = options.districts ?? (amapKey ? makeDistrictLookup(amapKey) : null);
   const getQuotes = options.hotelQuotes ?? (flyaiKey ? makeHotelQuotes(findHotels(flyaiKey)) : null);
+  const runLodgingAgent = options.lodgingAgent ?? createLodgingAgent({ storyteller, transit, getQuotes });
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     if (url.pathname === '/api/hotel-quotes') return hotelQuotesResponse(request, response, getQuotes);
+    if (url.pathname === '/api/lodging-agent') {
+      if (request.method !== 'POST') return json(response, 405, { error: '请使用 POST 请求。' });
+      let input;
+      try { input = await readJson(request); }
+      catch { return json(response, 400, { error: '请求格式不正确。' }); }
+      try {
+        const result = await runLodgingAgent(input);
+        return json(response, result.status === 'error' ? 400 : 200, result);
+      } catch (error) {
+        const safeMessage = String(error?.message || 'unknown error')
+          .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+          .replace(/([?&](?:key|api[_-]?key|token)=)[^&\s]+/gi, '$1[redacted]')
+          .slice(0, 180);
+        console.warn('[lodging-agent]', JSON.stringify({
+          reason: error?.name === 'TimeoutError' ? 'timeout' : 'runtime_error',
+          errorName: String(error?.name || 'Error').slice(0, 40),
+          message: safeMessage
+        }));
+        return json(response, 502, {
+          status: 'error',
+          error: '住宿推荐服务内部异常。请查看运行服务的终端日志中的 [lodging-agent] 记录。',
+          assistantMessage: '刚才没能算出推荐结果，稍后再试一次吧。'
+        });
+      }
+    }
     if (['/api/routes', '/api/share', '/api/access-legs', '/api/summary'].includes(url.pathname)) {
       if (request.method !== 'POST') return json(response, 405, { error: '请使用 POST 请求。' });
       let body;

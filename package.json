@@ -1,4 +1,8 @@
 {
   "name": "yanxianzhu",
-  "private": true
+  "private": true,
+  "scripts": {
+    "eval:generate": "node evals/generate-cases.js",
+    "eval:run": "node evals/run-agent-evals.js"
+  }
 }

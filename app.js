@@ -144,14 +144,14 @@ function buildNetwork(stations, lines) {
     return [...byLine.values()].sort(sortCandidates);
   }
 
-  function rankStations(points) {
+  function rankStations(points, limit = 3) {
     const seen = new Set();
     const ranked = [];
     for (const candidate of stationCandidates(points).sort(sortCandidates)) {
       if (seen.has(candidate.stationId)) continue;
       seen.add(candidate.stationId);
       ranked.push(candidate);
-      if (ranked.length === 3) break;
+      if (ranked.length === limit) break;
     }
     return ranked;
   }
@@ -479,7 +479,8 @@ function buildShareState({ cityId, lineId = '', stationId = '', checkIn = '', ch
     p: points.map((point) => point.added
       ? {
           n: point.name, a: 1, s: point.stationId, d: point.address || '',
-          x: Number(Number(point.coords[0]).toFixed(5)), y: Number(Number(point.coords[1]).toFixed(5))
+          x: Number(Number(point.coords[0]).toFixed(5)), y: Number(Number(point.coords[1]).toFixed(5)),
+          c: point.adcode || ''
         }
       : { n: point.name })
   };
@@ -538,7 +539,8 @@ function readShareState(raw, data) {
       if (typeof item.s !== 'string' || !Object.hasOwn(data.stations, item.s)) fail();
       state.places.set(name, {
         id: name, name, coords, stationId: item.s, added: true,
-        address: typeof item.d === 'string' ? item.d.slice(0, 120) : ''
+        address: typeof item.d === 'string' ? item.d.slice(0, 120) : '',
+        adcode: typeof item.c === 'string' && /^\d{6}$/.test(item.c) ? item.c : ''
       });
     } else {
       const place = placesByName.get(name);
@@ -593,9 +595,8 @@ function startApp() {
   const pages = ['city-page', 'places-page', 'results-page'].map($);
   const stepButtons = document.querySelectorAll('.steps button');
   let currentPageIndex = 0;
-  const lodgingGuideStorageKey = 'ylz.lodgingGuideSeen';
+  const lodgingGuideStorageKey = 'ylz.lodgingGuideSeen.v3';
   let lodgingGuideStep = 'station';
-  let lodgingGuideTimer;
   try {
     if (localStorage.getItem(lodgingGuideStorageKey) === '1') lodgingGuideStep = '';
   } catch { /* The guide can still be dismissed for the current page. */ }
@@ -632,6 +633,11 @@ function startApp() {
   let searchTimer;
   let searchRequest;
   let recommendation = [];
+  let agentRecommendations = [];
+  let agentState = {};
+  let agentConversationId = globalThis.crypto?.randomUUID?.() || `stay-${Date.now()}`;
+  let agentRequest;
+  let agentPendingBubble;
   let hotelQuoteKey = '';
   let hotelQuoteTimer;
   let hotelQuoteRequest;
@@ -740,7 +746,12 @@ function startApp() {
     updateDistrictToggle();
     setDistrictFeedback('');
     cancelLodgingTrips();
+    cancelAgentRequest();
     recommendation = [];
+    agentRecommendations = [];
+    agentState = {};
+    agentConversationId = globalThis.crypto?.randomUUID?.() || `stay-${Date.now()}`;
+    $('stay-agent-messages').replaceChildren();
     resetHotelQuotes();
     resetStationQuote();
     mapJourney = undefined;
@@ -768,6 +779,7 @@ function startApp() {
     }
     if (index === 2) {
       $('map-sidebar').append($('point-form'));
+      $('map-sidebar').append($('stay-agent-panel'));
       updateResults();
     }
     if (index !== 0) {
@@ -1272,28 +1284,26 @@ function startApp() {
 
   function renderLodgingGuide() {
     const ready = !pages[2].hidden && !$('lodging-current').hidden && !$('hotel-quotes-form').hidden;
-    const stationGuide = $('station-guide');
-    if (!ready || lodgingGuideStep !== 'station') {
-      window.clearTimeout(lodgingGuideTimer);
-      lodgingGuideTimer = undefined;
-      stationGuide.hidden = true;
-    } else if (stationGuide.hidden && lodgingGuideTimer === undefined) {
-      lodgingGuideTimer = window.setTimeout(() => {
-        lodgingGuideTimer = undefined;
-        stationGuide.hidden = false;
-      }, 500);
-    }
+    $('agent-guide').hidden = !ready || lodgingGuideStep !== 'agent';
+    $('station-guide').hidden = !ready || lodgingGuideStep !== 'station';
     $('quote-guide').hidden = !ready || lodgingGuideStep !== 'quote';
+    $('hotel-check-in').classList.toggle('guide-highlight', ready && lodgingGuideStep === 'quote');
+    $('stay-agent-input').classList.toggle('guide-highlight', ready && lodgingGuideStep === 'agent');
   }
 
   $('map-workspace').addEventListener('click', (event) => {
     const action = event.target.closest('[data-lodging-guide]')?.dataset.lodgingGuide;
     if (!action) return;
     if (action === 'next') {
-      lodgingGuideStep = 'quote';
+      lodgingGuideStep = lodgingGuideStep === 'station' ? 'quote' : 'agent';
       renderLodgingGuide();
-      $('quote-guide-done').focus({ preventScroll: true });
-      $('quote-guide').scrollIntoView({ block: 'nearest' });
+      if (lodgingGuideStep === 'quote') {
+        $('quote-guide-next').focus({ preventScroll: true });
+        $('quote-guide').scrollIntoView({ block: 'nearest' });
+      } else {
+        $('agent-guide-done').focus({ preventScroll: true });
+        $('agent-guide').scrollIntoView({ block: 'nearest' });
+      }
       return;
     }
     lodgingGuideStep = '';
@@ -1301,7 +1311,9 @@ function startApp() {
       localStorage.setItem(lodgingGuideStorageKey, '1');
     } catch { /* Storage restrictions should not block navigation. */ }
     renderLodgingGuide();
-    $(action === 'done' ? 'hotel-check-in' : 'view-lodging-trips').focus();
+    if (action !== 'done') {
+      $('view-lodging-trips').focus();
+    }
   });
 
   function stationLabel(name) {
@@ -1320,7 +1332,18 @@ function startApp() {
     return chip;
   }
 
+  function cancelAgentRequest() {
+    if (!agentRequest) return;
+    agentRequest.abort();
+    agentRequest = undefined;
+    agentPendingBubble?.remove();
+    agentPendingBubble = undefined;
+    $('stay-agent-send').disabled = false;
+  }
+
   function updateResults() {
+    cancelAgentRequest();
+    agentRecommendations = [];
     $('trip-points').replaceChildren(...Array.from(points, ([id, point]) => pointChip(id, point, updateResults)));
     if (!points.size) $('trip-points').append(element('span', '添加地点后即可查看推荐。'));
     recommendation = network.rankStations([...points.values()]);
@@ -1340,22 +1363,134 @@ function startApp() {
   function renderRecommendations() {
     $('hotel-quotes-form').hidden = !recommendation.length;
     $('recommendations').replaceChildren();
-    for (const { line, stationId } of recommendation) {
+    for (const [index, item] of recommendation.entries()) {
+      const { line, stationId, agentData } = item;
       const card = button(undefined, 'recommendation', () => openLine(line.id, stationId));
       card.style.setProperty('--line-color', line.color);
       card.setAttribute('aria-pressed', String(activeStationId === stationId));
+      if (agentData) card.append(element('span', `AI 推荐 ${agentData.rank}${agentData.constraintMatch === false ? ' · 备选' : ''}`, 'agent-rank'));
       card.append(element('strong', line.id), element('span', stationLabel(stations[stationId].name)));
       const quote = hotelQuotes?.byStation.get(stationId);
-      if (quote) {
+      if (quote && !agentData) {
         const label = quote.unavailable ? '暂时查不到报价' : !quote.sampleCount
           ? emptyQuoteLabel(quote, hotelQuotes)
           : `均价 ¥${quote.mean}${hotelQuotes.unit} · 中位价 ¥${quote.median}${hotelQuotes.unit} · ${quote.sampleCount} 家`;
         card.append(element('span', `${hotelQuotes.tierLabel}酒店 · ${label}`, 'hotel-quote'));
       }
+      if (agentData) {
+        const quoteText = agentData.quote?.status === 'available'
+          ? `${agentData.quote.tierLabel || '不限档次'} · 飞猪样本均价 ¥${agentData.quote.displayMeanPerNight}/间/晚 · ${agentData.quote.sampleCount} 家样本`
+          : agentData.quote?.status === 'no_budget_match' ? '附近可核验报价均超预算'
+            : agentData.quote?.status === 'no_nearby_hotels' ? '站点附近没有查到酒店样本'
+              : agentData.quote?.status === 'no_tier_match' ? '附近没有符合档次的酒店'
+                : $('hotel-check-in').value && $('hotel-check-out').value ? '暂时没有可核验的精确报价' : '选择入住日期后可核对飞猪报价';
+        card.append(element('span', quoteText, 'hotel-quote'));
+      }
       $('recommendations').append(card);
     }
   }
 
+  function addAgentMessage(text, role) {
+    const bubble = element('p', text, `stay-agent-bubble ${role}`);
+    $('stay-agent-messages').append(bubble);
+    while ($('stay-agent-messages').children.length > 40) $('stay-agent-messages').firstElementChild.remove();
+    $('stay-agent-messages').scrollTop = $('stay-agent-messages').scrollHeight;
+    return bubble;
+  }
+
+  function addAgentWaitingMessage() {
+    const bubble = element('p', '正在思考', 'stay-agent-bubble assistant stay-agent-waiting');
+    bubble.setAttribute('role', 'status');
+    const dots = document.createElement('span');
+    dots.className = 'stay-agent-dots';
+    dots.setAttribute('aria-hidden', 'true');
+    for (let index = 0; index < 3; index += 1) dots.append(document.createElement('i'));
+    bubble.append(dots);
+    $('stay-agent-messages').append(bubble);
+    while ($('stay-agent-messages').children.length > 40) $('stay-agent-messages').firstElementChild.remove();
+    $('stay-agent-messages').scrollTop = $('stay-agent-messages').scrollHeight;
+    return bubble;
+  }
+
+  function showAgentRecommendations(result) {
+    if (result.resolvedStay?.source === 'message') {
+      $('hotel-check-in').value = result.resolvedStay.checkIn;
+      $('hotel-check-out').value = result.resolvedStay.checkOut;
+    }
+    resetHotelQuotes();
+    agentRecommendations = result.recommendations.map((item) => {
+      const line = lineById.get(item.lineId);
+      if (!line || !stations[item.stationId]) return null;
+      const quote = item.quote || {};
+      const displayMeanPerNight = quote.meanPerNight ?? quote.mean;
+      return { ...item, quote: { ...quote, displayMeanPerNight } };
+    }).filter(Boolean).slice(0, 3);
+    recommendation = agentRecommendations.map((item) => ({
+      line: lineById.get(item.lineId), stationId: item.stationId, agentData: item
+    }));
+    if (recommendation[0]) setLodgingStation(recommendation[0].line.id, recommendation[0].stationId);
+    updateFliggyLink();
+    refreshMapJourney();
+    renderRecommendations();
+    renderStations();
+    renderLodgingTrips();
+    drawMap(map);
+    $('hotel-quotes-form').hidden = !recommendation.length;
+    $('hotel-quotes-status').textContent = '';
+    track('StayAgent.resultShown', {
+      cityId, recommendationCount: agentRecommendations.length,
+      fliggyStatus: result.providerStatus?.fliggy || 'unknown',
+      amapStatus: result.providerStatus?.amap || 'unknown',
+      unmetConstraintCount: result.unmetConstraints?.length || 0
+    });
+  }
+
+  const stayAgentForm = $('stay-agent-form');
+  stayAgentForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = $('stay-agent-input');
+    const message = input.value.trim();
+    if (!message || agentRequest) return;
+    addAgentMessage(message, 'user');
+    input.value = '';
+    const request = new AbortController();
+    agentRequest = request;
+    $('stay-agent-send').disabled = true;
+    agentPendingBubble = addAgentWaitingMessage();
+    track('StayAgent.messageSubmitted', { cityId, destinationCount: points.size, characterCount: message.length });
+    try {
+      const result = await postJson('/api/lodging-agent', {
+        conversationId: agentConversationId,
+        message,
+        context: {
+          cityId,
+          destinations: [...points.values()].map(({ id, name, coords, stationId, adcode }) => ({ id, name, coords, stationId, adcode })),
+          stay: {
+            checkIn: $('hotel-check-in').value,
+            checkOut: $('hotel-check-out').value,
+            tier: Number($('hotel-tier').value)
+          }
+        },
+        agentState
+      }, request.signal);
+      if (agentRequest !== request) return;
+      agentPendingBubble?.remove();
+      agentPendingBubble = undefined;
+      if (result.agentState) agentState = result.agentState;
+      addAgentMessage(result.assistantMessage || '我已经比较好了，推荐站点在下面。', 'assistant');
+      if (['recommendations', 'partial_data'].includes(result.status)) showAgentRecommendations(result);
+    } catch (error) {
+      if (agentRequest !== request) return;
+      agentPendingBubble?.remove();
+      agentPendingBubble = undefined;
+      addAgentMessage(error.message || '刚才没能完成比较，稍后再试一次吧。', 'assistant');
+    } finally {
+      if (agentRequest === request) {
+        agentRequest = undefined;
+        $('stay-agent-send').disabled = false;
+      }
+    }
+  });
   const viewedRecommendationCities = new Set();
   const recommendationObserver = new IntersectionObserver(([entry]) => {
     if (!entry.isIntersecting || pages[2].hidden || !recommendation.length || viewedRecommendationCities.has(cityId)) return;
@@ -1376,7 +1511,9 @@ function startApp() {
 
   function emptyQuoteLabel(quote, { radiusMeters = 800, tierLabel }) {
     if (!quote?.reason) return '暂无报价';
+    if (quote.reason === 'no-nearby-hotels') return `${radiusMeters} 米内没有查到酒店样本`;
     if (quote.reason === 'no-tier-hotels') return `${radiusMeters} 米内没有${tierLabel}酒店`;
+    if (quote.reason === 'no-budget-match') return `${radiusMeters} 米内可核验报价均超预算`;
     if (quote.reason === 'no-valid-prices') return `${radiusMeters} 米内有 ${quote.tierCount} 家${tierLabel}酒店，但暂无有效报价`;
     return `${radiusMeters} 米内没有酒店`;
   }
@@ -1488,6 +1625,14 @@ function startApp() {
   }
 
   function hotelFiltersChanged() {
+    cancelAgentRequest();
+    if (agentRecommendations.length) {
+      agentRecommendations = [];
+      agentState = {};
+      recommendation = recommendation.map(({ line, stationId }) => ({ line, stationId }));
+      renderRecommendations();
+      drawMap(map);
+    }
     updateFliggyLink();
     refreshStationQuote();
     refreshHotelQuotes();
@@ -1638,7 +1783,7 @@ function startApp() {
       throw new Error(fallback);
     }
     const body = await response.json().catch(() => { throw new Error(fallback); });
-    if (!response.ok) throw Object.assign(new Error(body?.error || fallback), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(body?.error || body?.assistantMessage || fallback), { status: response.status });
     return body;
   }
 
@@ -2098,7 +2243,9 @@ function startApp() {
     const { width, height } = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const cover = canvas !== map;
-    if (!cover) $('district-key').hidden = !districtsVisible || !districts.length;
+    if (!cover) {
+      $('district-key').hidden = !districtsVisible || !districts.length;
+    }
     const pixelRatio = window.devicePixelRatio || 1;
     canvas.width = Math.round(width * pixelRatio);
     canvas.height = Math.round(height * pixelRatio);
